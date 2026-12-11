@@ -202,7 +202,6 @@ synva/
 │
 ├── main.py
 └── requirements.txt
----
 ```
 ⚙️ Technology Stack
 
@@ -228,6 +227,7 @@ Google Auth| Firebase authentication
 
 The following commands provide access to SYNVA's different tools and services.
 
+```
 Command| Function
 "/start"| Start SYNVA
 "/ai"| AI Assistant
@@ -258,9 +258,9 @@ Command| Function
 "/broadcast"| Admin Broadcast
 "/stat"| Bot Statistics
 "/sup"| Support Information
-
+```
 ---
-
+```
 🔑 Environment Variables
 
 Configure the following environment variables before deployment.
@@ -314,7 +314,7 @@ LOG_GROUP_ID=
 AI_DAILY_LIMIT=30
 TTS_DAILY_LIMIT=20
 MAX_MEDIA_ITEMS=2000
-
+```
 Configuration Notes:
 
 - Only "BOT_TOKEN" is mandatory for basic startup according to the supplied configuration.
