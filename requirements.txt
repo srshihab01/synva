@@ -1,0 +1,21 @@
+aiohttp>=3.9.0
+yt-dlp[default,curl-cffi]>=2026.2.0
+deno>=2.3.0
+Pillow>=10.0.0
+qrcode>=7.4.2
+gTTS>=2.5.0
+edge-tts>=7.0.0
+google-auth>=2.29.0
+imageio-ffmpeg>=0.5.1
+pypdf>=5.0.0
+fpdf2>=2.8.0
+uharfbuzz>=0.39.0
+pypdfium2>=4.30.0
+tzdata>=2024.1
+# Pyrogram-first inspector (MTProto user session). `kurigram` is the actively maintained fork of
+# Pyrogram and installs the SAME `pyrogram` import package - do NOT install both. If you prefer the
+# original, replace with `pyrogram==2.0.106` (its older TL layer has no PeerSettings.registration_month,
+# so the registration month will always show "Unavailable"). The inspector is optional and stays
+# disabled unless API_ID / API_HASH / TELEGRAM_SESSION_STRING are all set.
+kurigram>=2.1.0
+tgcrypto>=1.2.5; platform_system != "Windows"
