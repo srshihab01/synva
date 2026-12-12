@@ -1,0 +1,164 @@
+"""Validated companion settings (per user, per mode) and shared timezone profile."""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from core import config
+from core import repository as repo
+
+LANGUAGES = ("auto", "en", "bn", "banglish")
+TONES = ("sweet", "playful", "calm")
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+# A small, readable timezone shortlist for the settings menu (any IANA name is accepted
+# when typed via /companion tz <Area/City>).
+TZ_SHORTLIST = (
+    "Asia/Dhaka",
+    "Asia/Kolkata",
+    "Asia/Karachi",
+    "Asia/Dubai",
+    "Asia/Riyadh",
+    "Asia/Kuala_Lumpur",
+    "Asia/Singapore",
+    "Asia/Tokyo",
+    "Europe/London",
+    "Europe/Paris",
+    "America/New_York",
+    "America/Los_Angeles",
+)
+
+
+def parse_hhmm(value: str) -> int | None:
+    """``"07:30"`` -> minutes after midnight; None if invalid."""
+    m = _HHMM.match(str(value or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def fmt_hhmm(minutes: int) -> str:
+    minutes %= 1440
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def valid_timezone(name: str) -> str | None:
+    """Return the canonical IANA name if *name* is usable, else None."""
+    candidate = str(name or "").strip()
+    if not candidate or len(candidate) > 64 or not re.fullmatch(r"[A-Za-z0-9_+\-/]+", candidate):
+        return None
+    try:
+        ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    return candidate
+
+
+def get_zone(name: str | None) -> ZoneInfo:
+    return ZoneInfo(valid_timezone(name or "") or valid_timezone(config.DEFAULT_TIMEZONE) or "UTC")
+
+
+@dataclass
+class CompanionSettings:
+    proactive_enabled: bool = False
+    interval_min: int = config.PROACTIVE_DEFAULT_INTERVAL_MIN
+    daily_cap: int = config.PROACTIVE_DAILY_CAP
+    quiet_start: str = config.QUIET_START_DEFAULT
+    quiet_end: str = config.QUIET_END_DEFAULT
+    sleep_reminder_enabled: bool = True
+    morning_enabled: bool = True
+    morning_time: str = config.QUIET_END_DEFAULT
+    language: str = "auto"
+    tone: str = "sweet"
+    companion_name: str = ""
+    blocked: bool = False
+    updated_at: int = field(default_factory=lambda: int(time.time()))
+
+    # -- derived helpers -------------------------------------------------------------
+    @property
+    def quiet_start_min(self) -> int:
+        return parse_hhmm(self.quiet_start) if parse_hhmm(self.quiet_start) is not None else 0
+
+    @property
+    def quiet_end_min(self) -> int:
+        v = parse_hhmm(self.quiet_end)
+        return v if v is not None else 7 * 60
+
+    @property
+    def quiet_enabled(self) -> bool:
+        return self.quiet_start_min != self.quiet_end_min
+
+    @property
+    def morning_min(self) -> int:
+        """Preferred wake-up message time, never earlier than the end of quiet hours."""
+        wanted = parse_hhmm(self.morning_time)
+        wanted = wanted if wanted is not None else self.quiet_end_min
+        if not self.quiet_enabled:
+            return wanted
+        # "earlier than quiet end" (measured from quiet end around the clock) is invalid
+        offset_wanted = (wanted - self.quiet_end_min) % 1440
+        offset_start = (self.quiet_start_min - self.quiet_end_min) % 1440
+        if offset_wanted >= offset_start:  # would land inside quiet hours
+            return self.quiet_end_min
+        return wanted
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def normalize(raw: dict | None) -> CompanionSettings:
+    """Build safe settings from an arbitrary stored dict (unknown/invalid values -> defaults)."""
+    raw = raw if isinstance(raw, dict) else {}
+    d = CompanionSettings()
+
+    def _int(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    d.proactive_enabled = bool(raw.get("proactive_enabled", False)) and not bool(raw.get("blocked", False))
+    d.interval_min = _int("interval_min", d.interval_min, config.PROACTIVE_MIN_INTERVAL_MIN, config.PROACTIVE_MAX_INTERVAL_MIN)
+    d.daily_cap = _int("daily_cap", d.daily_cap, 1, 12)
+    for key in ("quiet_start", "quiet_end"):
+        v = str(raw.get(key) or getattr(d, key)).strip()
+        setattr(d, key, v if parse_hhmm(v) is not None else getattr(d, key))
+    mt = str(raw.get("morning_time") or "").strip()
+    d.morning_time = mt if parse_hhmm(mt) is not None else d.quiet_end
+    d.sleep_reminder_enabled = bool(raw.get("sleep_reminder_enabled", True))
+    d.morning_enabled = bool(raw.get("morning_enabled", True))
+    d.language = raw.get("language") if raw.get("language") in LANGUAGES else "auto"
+    d.tone = raw.get("tone") if raw.get("tone") in TONES else "sweet"
+    d.companion_name = re.sub(r"[<>&\[\]{}\n\r\t]", "", str(raw.get("companion_name") or "")).strip()[:24]
+    d.blocked = bool(raw.get("blocked", False))
+    d.updated_at = _int("updated_at", int(time.time()), 0, 4_000_000_000)
+    return d
+
+
+async def load(user_id: int, mode: str) -> CompanionSettings:
+    return normalize(await repo.load_settings_raw(user_id, mode))
+
+
+async def save(user_id: int, mode: str, settings: CompanionSettings) -> CompanionSettings:
+    settings = normalize(settings.to_dict())  # re-validate before persisting
+    settings.updated_at = int(time.time())
+    await repo.save_settings_raw(user_id, mode, settings.to_dict())
+    return settings
+
+
+async def load_timezone(user_id: int) -> str:
+    prof = await repo.load_profile(user_id)
+    return valid_timezone(prof.get("timezone", "")) or valid_timezone(config.DEFAULT_TIMEZONE) or "UTC"
+
+
+async def save_timezone(user_id: int, tz_name: str) -> str | None:
+    tz = valid_timezone(tz_name)
+    if not tz:
+        return None
+    prof = await repo.load_profile(user_id)
+    prof["timezone"] = tz
+    prof["updated_at"] = int(time.time())
+    await repo.save_profile(user_id, prof)
+    return tz
