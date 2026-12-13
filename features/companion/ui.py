@@ -7,7 +7,12 @@ import time
 from core import mode_lock, ui
 from core import repository as repo
 from core.storage import StorageError
-from core.telegram_api import answer_callback_query, edit_message_text, send_message
+from core.telegram_api import (
+    answer_callback_query,
+    edit_message_reply_markup,
+    edit_message_text,
+    send_message,
+)
 from features.companion import history as cp_history
 from features.companion import memory as cp_memory
 from features.companion import settings as cs
@@ -25,15 +30,14 @@ QUIET_PRESETS = {
     "off": "No quiet hours",
 }
 MORNING_TIMES = ("0700", "0800", "0900", "1000")
-LANG_LABEL = {"auto": "🌐 Auto", "en": "🇬🇧 English", "bn": "🇧🇩 বাংলা", "banglish": "💬 Banglish"}
 TONE_LABEL = {
     "normal": "🙂 Normal",
     "caring": "🫂 Caring",
-    "deep": "💍 Wife / Husband",
+    "deep": "💍 Close Partner",
     "romantic": "🌹 Romantic",
-    "naughty": "😜 Dustami",
+    "naughty": "😜 Playful",
 }
-MODE_LABEL = {"girlfriend": ("💕", "Girlfriend"), "boyfriend": ("💙", "Boyfriend")}
+PERSONAL_TITLE = "Your Personal SYNVA"
 
 
 def _on(v: bool) -> str:
@@ -44,30 +48,56 @@ def _hhmm(v: str) -> str:
     return f"{v[:2]}:{v[2:]}"
 
 
+def _mode_icon(mode: str) -> str:
+    return "💕" if mode == "girlfriend" else "💙"
+
+
 def _tone_label(mode: str, tone: str) -> str:
     if tone == "deep":
         return "💍 Wife" if mode == "girlfriend" else "💍 Husband"
     return TONE_LABEL.get(tone, TONE_LABEL["caring"])
 
 
-async def _render(chat_id: int, msg_id: int | None, text: str, markup: dict, *, edit: bool = True) -> None:
+def personal_chat_buttons() -> dict:
+    return ui.keyboard(
+        [ui.primary("⚙️ Settings", "ais_cp_open_settings"), ui.exit_button("ais_ai_exit", "❌ Exit")]
+    )
+
+
+async def _hide_buttons(chat_id: int, msg_id: int | None) -> None:
+    if not msg_id:
+        return
+    try:
+        await edit_message_reply_markup(chat_id, msg_id, {"inline_keyboard": []})
+    except Exception:
+        pass
+
+
+async def _render(
+    chat_id: int, msg_id: int | None, text: str, markup: dict, *, edit: bool = True
+) -> int | None:
     body = f"<blockquote>{text}</blockquote>" if "<blockquote>" not in text else text
     if edit and msg_id:
         res = await edit_message_text(chat_id, msg_id, body, parse_mode="HTML", reply_markup=markup)
         if res and res.get("ok"):
-            return
+            return msg_id
         desc = str((res or {}).get("description", "")).lower()
         if "message is not modified" in desc:
-            return
-    await send_message(chat_id, body, parse_mode="HTML", reply_markup=markup)
+            return msg_id
+    res = await send_message(chat_id, body, parse_mode="HTML", reply_markup=markup)
+    if res and res.get("ok"):
+        return res["result"]["message_id"]
+    return None
 
 
 async def show_hub(
     chat_id: int, msg_id: int | None, user_id: int, hooks: dict, args: str = "", *, edit: bool = False
 ) -> bool:
-    if chat_id != user_id:
+    if int(chat_id) <= 0 or int(chat_id) != int(user_id):
         await send_message(
-            chat_id, "<blockquote>🔒 Companion settings are available in private chat only.</blockquote>", parse_mode="HTML"
+            chat_id,
+            "<blockquote>🔒 Personal SYNVA settings are available in private chat only.</blockquote>",
+            parse_mode="HTML",
         )
         return True
     if args.strip():
@@ -75,21 +105,21 @@ async def show_hub(
     lock = await _safe_lock(user_id)
     if lock is None:
         text = (
-            "💞 <b>Companion Hub</b>\n\nNo companion mode is active.\n"
-            "• <code>/girlfriend</code> or <code>/boyfriend</code> starts one (only one at a time).\n"
-            "• Every new chat starts in Assistant Mode."
+            f"✨ <b>{PERSONAL_TITLE}</b>\n\nPersonal mode is not active right now.\n"
+            "• Use <code>/girlfriend</code> or <code>/boyfriend</code> to start.\n"
+            "• Use <code>/ai</code> anytime for SYNVA AI Assistant."
         )
-        rows = [[ui.danger("🗑️ Delete Companion Data", "ais_cp_del")], [ui.close_button()]]
+        rows = [[ui.danger("🗑️ Remove Chat History", "ais_cp_del")], [ui.close_button()]]
     else:
-        icon, label = MODE_LABEL[lock["mode"]]
+        icon = _mode_icon(lock["mode"])
         text = (
-            f"💞 <b>Companion Hub</b>\n\n{icon} <b>{label} Mode</b> is active. "
-            "Its history is stored separately from Assistant chats."
+            f"{icon} <b>{PERSONAL_TITLE}</b>\n\nPersonal mode is currently active. "
+            "Your personal chat history is stored separately from SYNVA AI Assistant."
         )
         rows = [
-            [ui.primary(f"▶️ Resume {label} chat", "ais_cp_resume")],
-            [ui.primary("⚙️ Settings", "ais_cp_menu")],
-            [ui.danger("🗑️ Delete Companion Data", "ais_cp_del")],
+            [ui.primary("💬 Start Chat", "ais_cp_start")],
+            [ui.primary("⚙️ Settings", "ais_cp_open_settings")],
+            [ui.danger("🗑️ Remove Chat", "ais_cp_remove_ask")],
             [ui.close_button()],
         ]
     await _render(chat_id, msg_id, text, ui.keyboard(*rows), edit=edit)
@@ -104,42 +134,44 @@ async def _safe_lock(user_id: int) -> dict | None:
 
 
 def _settings_text(mode: str, s: cs.CompanionSettings, tz: str) -> str:
-    icon, label = MODE_LABEL[mode]
+    icon = _mode_icon(mode)
     quiet = (
         "Disabled"
         if not s.quiet_enabled
         else f"{_hhmm(s.quiet_start.replace(':', ''))} – {_hhmm(s.quiet_end.replace(':', ''))}"
     )
+    lang_display = cs.LANGUAGE_LABELS.get(s.language, cs.LANGUAGE_LABELS["auto"])
     return (
-        f"⚙️ <b>{icon} {label} Settings</b>\n\n"
-        f"🔔 Proactive messages: <b>{_on(s.proactive_enabled)}</b>\n"
-        f"⏱️ Check-in interval: <code>{s.interval_min // 60}h{(s.interval_min % 60) or ''}</code> · max <code>{s.daily_cap}</code>/day\n"
-        f"🌙 Quiet hours: <code>{quiet}</code>\n"
-        f"😴 Sleep reminder: <b>{_on(s.sleep_reminder_enabled)}</b>\n"
-        f"☀️ Morning greeting: <b>{_on(s.morning_enabled)}</b> at <code>{cs.fmt_hhmm(s.morning_min)}</code>\n"
+        f"⚙️ <b>{icon} {PERSONAL_TITLE} • Settings</b>\n\n"
+        f"🔔 Proactive Messages: <b>{_on(s.proactive_enabled)}</b>\n"
+        f"⏱️ Check-in Interval: <code>{s.interval_min // 60}h{(s.interval_min % 60) or ''}</code> · max <code>{s.daily_cap}</code>/day\n"
+        f"🌙 Quiet Hours: <code>{quiet}</code>\n"
+        f"😴 Sleep Reminder: <b>{_on(s.sleep_reminder_enabled)}</b>\n"
+        f"☀️ Morning Greeting: <b>{_on(s.morning_enabled)}</b> at <code>{cs.fmt_hhmm(s.morning_min)}</code>\n"
         f"🕒 Timezone: <code>{html.escape(tz)}</code>\n"
-        f"🗣️ Language: <b>{LANG_LABEL.get(s.language, LANG_LABEL['auto'])}</b> · Mode: <b>{_tone_label(mode, s.tone)}</b>\n\n"
-        "<i>Messages are best-effort: Telegram notifications may be delayed or muted on your device, "
-        "and I can't wake you or make you sleep.</i>"
+        f"🗣️ Language: <b>{lang_display}</b> · Style: <b>{_tone_label(mode, s.tone)}</b>\n\n"
+        "<i>Messages are best-effort and depend on your Telegram notification settings.</i>"
     )
 
 
 def _settings_markup() -> dict:
     return ui.keyboard(
-        [ui.primary("🔔 Proactive", "ais_cp_tg:pro"), ui.primary("😴 Sleep reminder", "ais_cp_tg:sleep")],
-        [ui.primary("☀️ Morning", "ais_cp_tg:morn"), ui.primary("⏰ Wake time", "ais_cp_mt")],
-        [ui.primary("⏱️ Interval", "ais_cp_int"), ui.primary("📈 Daily max", "ais_cp_cap")],
-        [ui.primary("🌙 Quiet hours", "ais_cp_q"), ui.primary("🕒 Timezone", "ais_cp_tz")],
-        [ui.primary("🗣️ Language", "ais_cp_lang"), ui.primary("🎭 Mode / Tone", "ais_cp_tone")],
-        [ui.primary("🔓 Release Mode", "ais_cp_release")],
+        [ui.primary("🔔 Proactive", "ais_cp_tg:pro"), ui.primary("😴 Sleep Reminder", "ais_cp_tg:sleep")],
+        [ui.primary("☀️ Morning", "ais_cp_tg:morn"), ui.primary("⏰ Wake Time", "ais_cp_mt")],
+        [ui.primary("⏱️ Interval", "ais_cp_int"), ui.primary("📈 Daily Max", "ais_cp_cap")],
+        [ui.primary("🌙 Quiet Hours", "ais_cp_q"), ui.primary("🕒 Timezone", "ais_cp_tz")],
+        [ui.primary("🗣️ Language", "ais_cp_lang"), ui.primary("🎭 Style / Tone", "ais_cp_tone")],
+        [ui.danger("🗑️ Remove Chat", "ais_cp_remove_ask")],
         [ui.back("ais_cp_back")],
     )
 
 
-async def _show_settings(chat_id, msg_id, user_id, mode) -> None:
+async def _show_settings(
+    chat_id: int, msg_id: int | None, user_id: int, mode: str, *, edit: bool = True
+) -> int | None:
     s = await cs.load(user_id, mode)
     tz = await cs.load_timezone(user_id)
-    await _render(chat_id, msg_id, _settings_text(mode, s, tz), _settings_markup())
+    return await _render(chat_id, msg_id, _settings_text(mode, s, tz), _settings_markup(), edit=edit)
 
 
 def _picker(title: str, buttons: list[dict], cols: int = 2) -> tuple[str, dict]:
@@ -150,7 +182,8 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
     if not data.startswith("ais_cp_"):
         return False
     cq_id = cq["id"]
-    if chat_id != user_id:
+    from_id = int((cq.get("from") or {}).get("id") or 0)
+    if int(chat_id) <= 0 or int(chat_id) != int(user_id) or from_id != int(user_id):
         await answer_callback_query(cq_id, "🔒 Private chat only.", show_alert=True)
         return True
     try:
@@ -168,51 +201,125 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
     if data == "ais_cp_hub":
         await ans()
         return await show_hub(chat_id, msg_id, user_id, hooks, edit=True)
+
     if data.startswith(("ais_cp_del", "ais_cp_dh", "ais_cp_dm", "ais_cp_dc")):
         return await _route_delete(cq_id, chat_id, msg_id, user_id, data, hooks)
 
     if data == "ais_cp_resume":
         await ans()
-        if not await hooks["resume"](chat_id, msg_id, user_id):
-            await ans("⌛ No active companion to resume.", True)
+        ok = await hooks["resume"](chat_id, msg_id, user_id, edit=True)
+        if not ok:
+            await ans("⌛ No active Personal SYNVA session found.", True)
         return True
-    if data == "ais_cp_release":
-        released = await hooks["release"](chat_id, user_id)
-        await ans("🔓 Released" if released else "No active companion", False)
-        await _render(
-            chat_id,
-            msg_id,
-            "🔓 <b>Companion mode released.</b>\nYour history is kept. You can now start <code>/girlfriend</code> or <code>/boyfriend</code> again, and new chats stay in Assistant Mode.",
-            ui.keyboard([ui.primary("🤖 Start Assistant Chat", "ais_cp_assistant")], [ui.close_button()]),
-        )
+
+    if data == "ais_cp_start":
+        await ans("✨ Ready to chat!")
+        ok = await hooks["start_chat"](chat_id, msg_id, user_id)
+        if not ok:
+            await ans("⌛ No active Personal SYNVA session found.", True)
         return True
+
     if data == "ais_cp_assistant":
         await ans()
         await hooks["init_assistant"](chat_id, msg_id, user_id)
         return True
 
+    if data == "ais_cp_release":
+        released = await hooks["release"](chat_id, user_id)
+        await ans("Switched" if released else "No active mode", False)
+        await hooks["init_assistant"](chat_id, msg_id, user_id)
+        return True
+
     if mode is None:
-        await ans("⌛ This menu expired - no companion mode is active.", True)
+        await ans("⌛ This menu has expired.", True)
         return await show_hub(chat_id, msg_id, user_id, hooks, edit=True)
+
+    if data == "ais_cp_remove_ask":
+        await ans()
+        token = _new_pending(user_id, "remove_all", mode)
+        icon = _mode_icon(mode)
+        await _render(
+            chat_id,
+            msg_id,
+            (
+                f"⚠️ <b>Remove Chat History?</b>\n\n"
+                f"This will permanently delete all conversation history for <b>{icon} {PERSONAL_TITLE}</b>.\n"
+                f"Your SYNVA AI Assistant chats will not be affected.\n"
+                f"<i>Confirmation expires in {CONFIRM_TTL_SEC // 60} minutes.</i>"
+            ),
+            ui.keyboard(
+                [ui.danger("🗑️ Yes, Remove All History", f"ais_cp_remove_ok:{mode}:{token}")],
+                [ui.cancel("ais_cp_menu")],
+            ),
+            edit=True,
+        )
+        return True
+
+    if data.startswith("ais_cp_remove_ok:"):
+        parts = data.split(":")
+        pend = _pending.get(user_id)
+        if (
+            len(parts) != 3
+            or not pend
+            or pend["kind"] != "remove_all"
+            or pend["token"] != parts[2]
+            or pend["mode"] != parts[1]
+            or pend["exp"] < time.time()
+        ):
+            _pending.pop(user_id, None)
+            await ans("⌛ Confirmation expired. Please try again.", True)
+            await _show_settings(chat_id, msg_id, user_id, mode, edit=True)
+            return True
+        _pending.pop(user_id, None)
+        target_mode = parts[1]
+        await cp_history.delete(user_id, target_mode)
+        sess = hooks["sessions"].get((int(chat_id), int(user_id)))
+        if sess and sess.get("companion") and sess.get("mode") == target_mode:
+            sess["history"] = []
+        await ans("🗑️ Personal chat history removed!")
+        await _render(
+            chat_id,
+            msg_id,
+            f"✅ <b>Chat History Removed</b>\n\nAll conversation history for <b>{PERSONAL_TITLE}</b> has been permanently deleted.",
+            ui.keyboard(
+                [ui.primary("💬 Start Chat", "ais_cp_start")],
+                [ui.back("ais_cp_menu")],
+            ),
+            edit=True,
+        )
+        return True
 
     if data == "ais_cp_back":
         await ans()
-        sess = hooks["sessions"].get((chat_id, user_id))
+        sess = hooks["sessions"].get((int(chat_id), int(user_id)))
         if sess and sess.get("companion"):
-            from features.ai.chat import _companion_buttons
-
-            icon, label = MODE_LABEL[mode]
-            await _render(
-                chat_id, msg_id, f"{icon} <b>{label} Mode</b> — chat below. 🤖 AI companion.", _companion_buttons()
+            icon = _mode_icon(mode)
+            new_id = await _render(
+                chat_id,
+                msg_id,
+                f"{icon} <b>{PERSONAL_TITLE}</b>\n\nSend your message below to continue chatting.",
+                personal_chat_buttons(),
+                edit=True,
             )
+            if new_id:
+                sess["last_btn_msg_id"] = new_id
             return True
         return await show_hub(chat_id, msg_id, user_id, hooks, edit=True)
 
     s = await cs.load(user_id, mode)
 
+    if data == "ais_cp_open_settings":
+        await ans()
+        await _hide_buttons(chat_id, msg_id)
+        new_id = await _show_settings(chat_id, None, user_id, mode, edit=False)
+        sess = hooks["sessions"].get((int(chat_id), int(user_id)))
+        if sess is not None and new_id:
+            sess["last_btn_msg_id"] = new_id
+        return True
+
     if data == "ais_cp_menu":
         await ans()
-        await _show_settings(chat_id, msg_id, user_id, mode)
+        await _show_settings(chat_id, msg_id, user_id, mode, edit=True)
         return True
 
     if data.startswith("ais_cp_tg:"):
@@ -225,46 +332,54 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
         elif which == "morn":
             s.morning_enabled = not s.morning_enabled
         else:
-            await ans("Unknown option", True)
+            await ans("Invalid option.", True)
             return True
         await cs.save(user_id, mode, s)
         await ans("Saved ✅")
-        await _show_settings(chat_id, msg_id, user_id, mode)
+        await _show_settings(chat_id, msg_id, user_id, mode, edit=True)
         return True
 
     picks: dict[str, tuple[str, list[dict], int]] = {
         "ais_cp_int": (
-            "⏱️ <b>How often may I check in?</b>\nMessages are spread out and capped per day.",
+            "⏱️ <b>Check-in Interval</b>\nChoose how often proactive check-ins may be sent.",
             [ui.primary(f"{m // 60}h", f"ais_cp_int_set:{m}") for m in INTERVALS],
             2,
         ),
         "ais_cp_cap": (
-            "📈 <b>Maximum check-ins per day</b>\nChoose how many proactive check-ins you'd like.",
+            "📈 <b>Daily Check-in Limit</b>\nChoose the maximum check-ins per day.",
             [ui.primary(str(n), f"ais_cp_cap_set:{n}") for n in CAPS],
             2,
         ),
         "ais_cp_q": (
-            "🌙 <b>Quiet hours</b>\nNo ordinary messages are sent during this window.",
+            "🌙 <b>Quiet Hours</b>\nNo proactive messages will be sent during this window.",
             [ui.primary(label, f"ais_cp_q_set:{k}") for k, label in QUIET_PRESETS.items()],
             1,
         ),
         "ais_cp_mt": (
-            "⏰ <b>Preferred morning message time</b>\nNever earlier than quiet hours end.",
+            "⏰ <b>Morning Greeting Time</b>\nScheduled after your quiet hours end.",
             [ui.primary(_hhmm(t), f"ais_cp_mt_set:{t}") for t in MORNING_TIMES],
             2,
         ),
         "ais_cp_tz": (
-            "🕒 <b>Your timezone</b>\nChoose a city or type <code>/companion tz Area/City</code>.",
+            "🕒 <b>Your Timezone</b>\nSelect your city or use <code>/companion tz Area/City</code>.",
             [ui.primary(z.split("/")[-1].replace("_", " "), f"ais_cp_tz_set:{i}") for i, z in enumerate(cs.TZ_SHORTLIST)],
             2,
         ),
         "ais_cp_lang": (
-            f"🗣️ <b>Chat Language</b>\nChoose your preferred language.\nCurrent: <b>{LANG_LABEL.get(s.language, LANG_LABEL['auto'])}</b>",
-            [ui.primary(v, f"ais_cp_lang_set:{k}") for k, v in LANG_LABEL.items()],
+            (
+                f"🗣️ <b>Chat Language (20 Languages)</b>\n"
+                f"Select your preferred language (default is Auto).\n"
+                f"Current: <b>{cs.LANGUAGE_LABELS.get(s.language, cs.LANGUAGE_LABELS['auto'])}</b>"
+            ),
+            [ui.primary(v, f"ais_cp_lang_set:{k}") for k, v in cs.LANGUAGE_LABELS.items()],
             2,
         ),
         "ais_cp_tone": (
-            f"🎭 <b>Relationship Style & Tone</b>\nChoose how Synva AI talks and behaves with you.\nCurrent: <b>{_tone_label(mode, s.tone)}</b>",
+            (
+                f"🎭 <b>Style &amp; Tone</b>\n"
+                f"Choose how {PERSONAL_TITLE} responds to you.\n"
+                f"Current: <b>{_tone_label(mode, s.tone)}</b>"
+            ),
             [ui.primary(_tone_label(mode, k), f"ais_cp_tone_set:{k}") for k in cs.TONES],
             2,
         ),
@@ -273,7 +388,7 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
         await ans()
         title, buttons, cols = picks[data]
         text, markup = _picker(title, buttons, cols=cols)
-        await _render(chat_id, msg_id, text, markup)
+        await _render(chat_id, msg_id, text, markup, edit=True)
         return True
 
     if data.startswith("ais_cp_tz_set:") and data.split(":")[1].isdigit():
@@ -281,7 +396,7 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
         if idx < len(cs.TZ_SHORTLIST):
             await cs.save_timezone(user_id, cs.TZ_SHORTLIST[idx])
             await ans("Saved ✅")
-            await _show_settings(chat_id, msg_id, user_id, mode)
+            await _show_settings(chat_id, msg_id, user_id, mode, edit=True)
             return True
 
     changed = True
@@ -305,18 +420,18 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
     else:
         changed = False
     if not changed:
-        await ans("⌛ That option isn't valid anymore.", True)
+        await ans("⌛ That option is no longer valid.", True)
         return True
     await cs.save(user_id, mode, s)
     await ans("Saved ✅")
-    await _show_settings(chat_id, msg_id, user_id, mode)
+    await _show_settings(chat_id, msg_id, user_id, mode, edit=True)
     return True
 
 
 def _new_pending(user_id: int, kind: str, mode: str) -> str:
     if len(_pending) > 2000:
         _pending.clear()
-    token = secrets.token_hex(3)
+    token = secrets.token_hex(4)
     _pending[user_id] = {"kind": kind, "mode": mode, "token": token, "exp": time.time() + CONFIRM_TTL_SEC}
     return token
 
@@ -326,14 +441,16 @@ async def _route_delete(cq_id, chat_id, msg_id, user_id, data, hooks) -> bool:
     if data == "ais_cp_del":
         await ans()
         rows = []
-        for mode, (icon, label) in MODE_LABEL.items():
-            rows.append([ui.danger(f"🗑️ {icon} {label} chat history", f"ais_cp_dh:{mode}")])
-            rows.append([ui.danger(f"🧠 {icon} {label} memories", f"ais_cp_dm:{mode}")])
+        for m in repo.COMPANION_MODES:
+            icon = _mode_icon(m)
+            tag = "Girlfriend" if m == "girlfriend" else "Boyfriend"
+            rows.append([ui.danger(f"🗑️ {icon} Remove {tag} Chat History", f"ais_cp_dh:{m}")])
+            rows.append([ui.danger(f"🧠 {icon} Clear {tag} Memories", f"ais_cp_dm:{m}")])
         rows.append([ui.back("ais_cp_hub")])
         await _render(
             chat_id,
             msg_id,
-            "🗑️ <b>Delete Companion Data</b>\n\nThis menu is separate from Assistant chat clearing. Nothing is deleted until you confirm on the next screen.",
+            f"🗑️ <b>Remove {PERSONAL_TITLE} Data</b>\n\nAssistant chats are not affected. Nothing is deleted until you confirm.",
             ui.keyboard(*rows),
         )
         return True
@@ -342,18 +459,18 @@ async def _route_delete(cq_id, chat_id, msg_id, user_id, data, hooks) -> bool:
         kind = "h" if data.startswith("ais_cp_dh:") else "m"
         mode = data.split(":", 1)[1]
         if mode not in repo.COMPANION_MODES:
-            await ans("Invalid option", True)
+            await ans("Invalid option.", True)
             return True
         token = _new_pending(user_id, kind, mode)
-        icon, label = MODE_LABEL[mode]
-        what = "the entire conversation history" if kind == "h" else "everything I remember about you"
+        icon = _mode_icon(mode)
+        what = "all conversation history" if kind == "h" else "all saved personal notes"
         await ans()
         await _render(
             chat_id,
             msg_id,
-            f"⚠️ <b>Confirm deletion</b>\n\nPermanently delete {what} for <b>{icon} {label}</b>?\nThis cannot be undone. Your Assistant chats are not affected.\n<i>Expires in {CONFIRM_TTL_SEC // 60} minutes.</i>",
+            f"⚠️ <b>Confirm Removal</b>\n\nPermanently delete {what} for <b>{icon} {PERSONAL_TITLE}</b>?\nThis cannot be undone.\n<i>Expires in {CONFIRM_TTL_SEC // 60} minutes.</i>",
             ui.keyboard(
-                [ui.danger("🗑️ Yes, delete permanently", f"ais_cp_dc:{kind}:{mode}:{token}")],
+                [ui.danger("🗑️ Yes, Delete Permanently", f"ais_cp_dc:{kind}:{mode}:{token}")],
                 [ui.cancel("ais_cp_del")],
             ),
         )
@@ -371,27 +488,27 @@ async def _route_delete(cq_id, chat_id, msg_id, user_id, data, hooks) -> bool:
             or pend["exp"] < time.time()
         ):
             _pending.pop(user_id, None)
-            await ans("⌛ This confirmation expired. Open the menu again.", True)
+            await ans("⌛ Confirmation expired. Please try again.", True)
             return True
         _pending.pop(user_id, None)
         kind, mode = parts[1], parts[2]
         if kind == "h":
             await cp_history.delete(user_id, mode)
-            sess = hooks["sessions"].get((chat_id, user_id))
+            sess = hooks["sessions"].get((int(chat_id), int(user_id)))
             if sess and sess.get("companion") and sess.get("mode") == mode:
                 sess["history"] = []
         else:
             await cp_memory.forget_all(user_id, mode)
-        icon, label = MODE_LABEL[mode]
+        icon = _mode_icon(mode)
         await ans("🗑️ Deleted")
         await _render(
             chat_id,
             msg_id,
-            f"✅ <b>Deleted.</b> {'Conversation history' if kind == 'h' else 'Memories'} for {icon} {label} removed.",
+            f"✅ <b>Removed.</b> {'Chat history' if kind == 'h' else 'Saved notes'} for {icon} {PERSONAL_TITLE} deleted.",
             ui.keyboard([ui.back("ais_cp_del")], [ui.close_button()]),
         )
         return True
-    await ans("Unknown option", True)
+    await ans("Unknown option.", True)
     return True
 
 
