@@ -183,7 +183,6 @@ async def _hide_buttons(chat_id: int, message_id: int):
 
 
 def _ai_three_buttons(sess: dict | None = None) -> dict:
-    """Standard AI panel. Companion sessions get the companion panel instead."""
     if sess and sess.get("companion"):
         return _companion_buttons()
     return ui.keyboard(
@@ -195,7 +194,6 @@ def _ai_three_buttons(sess: dict | None = None) -> dict:
 def _companion_buttons() -> dict:
     return ui.keyboard(
         [ui.primary("⚙️ Companion Settings", "ais_cp_menu")],
-        [ui.primary("🔓 Release Mode", "ais_cp_release")],
         [ui.exit_button("ais_ai_exit", "❌ Exit AI")],
     )
 
@@ -323,9 +321,6 @@ async def _apply_pref_tags(user_id: int, raw_reply: str) -> str:
 
 
 def _normalize_thread(t: dict, is_private: bool = True, romantic_seen: bool = False) -> tuple[dict | None, bool]:
-    """Normalise an ASSISTANT thread. Companion data never lives in ``ai_chats`` any more;
-    a legacy romantic thread is coerced to assistant ONLY if it somehow reaches this
-    function (callers filter them out first, see ``_split_legacy``)."""
     if not isinstance(t, dict) or not t.get("id"):
         return None, romantic_seen
     msgs = t.get("messages") if isinstance(t.get("messages"), list) else []
@@ -348,7 +343,6 @@ def _normalize_thread(t: dict, is_private: bool = True, romantic_seen: bool = Fa
 
 
 def _split_legacy(threads: list) -> tuple[list, list]:
-    """Separate un-migrated legacy romantic threads from assistant threads."""
     keep, legacy = [], []
     for t in threads:
         if isinstance(t, dict) and str(t.get("mode") or "").lower() in ROMANTIC_MODES:
@@ -362,8 +356,6 @@ ai_legacy_romantic: dict[tuple[int, int], list] = {}
 
 
 async def _load_chat_threads(chat_id: int, user_id: int) -> list:
-    """Load ASSISTANT threads. Raises StorageError instead of returning [] on an outage
-    (an empty list would be saved back later and wipe the user's real data)."""
     key = (int(chat_id), int(user_id))
     if key in ai_threads_cache:
         return ai_threads_cache[key]
@@ -396,21 +388,18 @@ async def _save_chat_threads(chat_id: int, user_id: int, threads: list):
     trimmed = []
     for t in threads[:MAX_SAVED_THREADS]:
         if str(t.get("mode") or "assistant") in ROMANTIC_MODES:
-            continue  # companion data is stored in companion_history, never here
+            continue
         norm, _ = _normalize_thread(t)
         if norm:
             trimmed.append(norm)
     _evict_if_needed(ai_threads_cache)
     ai_threads_cache[key] = trimmed
     if database.is_db_enabled():
-        # Legacy romantic threads that have not been migrated yet are written back untouched.
         payload = trimmed + list(ai_legacy_romantic.get(key, []))
         await database.fb_request("PUT", f"ai_chats/{_scope_db_key(chat_id, user_id)}", {"threads": payload})
 
 
 async def _clear_chat_threads(chat_id: int, user_id: int):
-    """Delete ASSISTANT prompt threads only. Companion history lives elsewhere and any
-    legacy (not yet migrated) romantic thread is preserved."""
     key = (int(chat_id), int(user_id))
     ai_threads_cache[key] = []
     if not database.is_db_enabled():
@@ -508,6 +497,7 @@ async def _call_primary_ai(
     system_prompt: str,
     image_bytes: bytes = None,
     media_parts: list = None,
+    temperature: float = 0.65,
 ) -> str:
     api_key = config.GEMINI_API_KEY
     session = get_session()
@@ -538,7 +528,7 @@ async def _call_primary_ai(
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.65, "maxOutputTokens": 4096},
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": 4096},
     }
 
     models = [
@@ -587,7 +577,7 @@ async def _call_primary_ai(
     return ""
 
 
-async def _call_backup_ai(history: list, system_prompt: str) -> str:
+async def _call_backup_ai(history: list, system_prompt: str, temperature: float = 0.65) -> str:
     api_key = config.GROQ_API_KEY or config.BACKUP_AI_KEY
     session = get_session()
     if not api_key or session is None:
@@ -613,7 +603,7 @@ async def _call_backup_ai(history: list, system_prompt: str) -> str:
 
     for model in dict.fromkeys(models):
         try:
-            payload = {"model": model, "messages": messages, "temperature": 0.65, "max_tokens": 4096}
+            payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 4096}
             async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers, timeout=_AI_TIMEOUT) as resp:
                 if resp.status == 200:
                     data = await resp.json()
@@ -640,19 +630,21 @@ async def ask_synva_ai(
     system_prompt: str,
     image_bytes: bytes = None,
     media_parts: list = None,
+    temperature: float = 0.65,
 ) -> str:
     reply = await _call_primary_ai(
         history,
         system_prompt,
         image_bytes=image_bytes,
         media_parts=media_parts,
+        temperature=temperature,
     )
     if reply:
         return _harden_ai_output(reply)
     has_audio = any(mime.startswith("audio/") for mime, _ in (media_parts or []))
     if has_audio:
         return ""
-    reply = await _call_backup_ai(history, system_prompt)
+    reply = await _call_backup_ai(history, system_prompt, temperature=temperature)
     if reply:
         return _harden_ai_output(reply)
     return ""
@@ -808,7 +800,7 @@ async def handle_quick_ai_action(chat_id: int, msg_id: int, user_id: int, payloa
 async def _init_session(chat_id: int, msg_id: int, user_id: int, mode: str = "assistant", send_banner: bool = True) -> dict:
     await mode_manager.clear_all_modes(chat_id, user_id)
     is_private = _is_private_chat(chat_id, user_id)
-    safe_mode = "assistant"  # every new chat starts in Assistant Mode; companions attach via the lock
+    safe_mode = "assistant"
 
     threads, prefs, u = await asyncio.gather(
         _load_chat_threads(chat_id, user_id),
@@ -1012,7 +1004,7 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                 await answer_callback_query(cq["id"], "⚠️ Prompt not found.", show_alert=True)
                 return True
             picked = threads[idx]
-            mode = "assistant"  # companion chats are resumed via the companion menu, never here
+            mode = "assistant"
             sess = ai_sessions.setdefault(key, {"chat_id": int(chat_id), "user_id": int(user_id)})
             sess.update(
                 {
@@ -1094,7 +1086,20 @@ async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, dat
                     [ui.cancel("ais_ai_back_panel")],
                 ),
             )
-            sess = ai_sessions.setdefault(key, {"chat_id": int(chat_id), "user_id": int(user_id), "thread_id": uuid.uuid4().hex[:8], "title": "New Chat", "custom_title": False, "mode": "assistant", "mode_locked": False, "history": [], "last_btn_msg_id": None})
+            sess = ai_sessions.setdefault(
+                key,
+                {
+                    "chat_id": int(chat_id),
+                    "user_id": int(user_id),
+                    "thread_id": uuid.uuid4().hex[:8],
+                    "title": "New Chat",
+                    "custom_title": False,
+                    "mode": "assistant",
+                    "mode_locked": False,
+                    "history": [],
+                    "last_btn_msg_id": None,
+                },
+            )
             if res and res.get("ok"):
                 sess["last_btn_msg_id"] = res["result"]["message_id"]
             return True
@@ -1254,7 +1259,12 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
                 send_chat_action(chat_id, "typing"),
             )
         except StorageError:
-            await send_message(chat_id, "<blockquote>⚠️ Storage is temporarily unavailable, so your chat was not saved. Please try again shortly.</blockquote>", parse_mode="HTML", reply_to_message_id=msg_id)
+            await send_message(
+                chat_id,
+                "<blockquote>⚠️ Storage is temporarily unavailable, so your chat was not saved. Please try again shortly.</blockquote>",
+                parse_mode="HTML",
+                reply_to_message_id=msg_id,
+            )
             return True
         wait_id = wait_res["result"]["message_id"] if (wait_res and wait_res.get("ok")) else None
         stop_anim = asyncio.Event()
@@ -1288,16 +1298,21 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         is_companion = bool(sess.get("companion")) and is_private and active_mode in ROMANTIC_MODES
         identity_ctx = _format_identity_context(sender, chat_id, user_id, cached or {}, prefs, quota, len(threads))
         if is_companion:
-            # Companion prompts never include assistant threads (cross-mode isolation).
             full_system = AI_SYSTEM_PROMPT + await _companion_prompt(user_id, active_mode, clean_text, prefs) + identity_ctx
         else:
-            full_system = AI_SYSTEM_PROMPT + _format_mode_context("assistant", is_private) + identity_ctx + _build_cross_chat_context(threads, sess["thread_id"])
+            full_system = (
+                AI_SYSTEM_PROMPT
+                + _format_mode_context("assistant", is_private)
+                + identity_ctx
+                + _build_cross_chat_context(threads, sess["thread_id"])
+            )
 
         history = list(sess["history"][-14:])
         history.append({"role": "user", "content": user_prompt})
+        temp = 0.82 if is_companion else 0.65
 
         try:
-            raw_reply = await ask_synva_ai(history, full_system, media_parts=media_parts)
+            raw_reply = await ask_synva_ai(history, full_system, media_parts=media_parts, temperature=temp)
         finally:
             stop_anim.set()
             await anim_task
@@ -1308,7 +1323,9 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
                 await edit_message_text(chat_id, wait_id, err_msg, parse_mode="HTML", reply_markup=_ai_three_buttons(sess))
                 sess["last_btn_msg_id"] = wait_id
             else:
-                er = await send_message(chat_id, err_msg, parse_mode="HTML", reply_markup=_ai_three_buttons(sess), reply_to_message_id=msg_id)
+                er = await send_message(
+                    chat_id, err_msg, parse_mode="HTML", reply_markup=_ai_three_buttons(sess), reply_to_message_id=msg_id
+                )
                 if er and er.get("ok"):
                     sess["last_btn_msg_id"] = er["result"]["message_id"]
             return True
@@ -1369,9 +1386,6 @@ async def handle_message(chat_id: int, msg: dict, user_id: int, text: str) -> bo
         return True
 
 
-# ----------------------------------------------------------------------------------
-# Companion modes (exclusive, lock-protected, independent history)
-# ----------------------------------------------------------------------------------
 def _companion_sess_dict(chat_id: int, user_id: int, mode: str, doc: dict) -> dict:
     icon, label = _mode_badge(mode)
     return {
@@ -1423,13 +1437,20 @@ async def _activate_companion(chat_id: int, msg_id: int, user_id: int, target_mo
     icon, label = _mode_badge(target_mode)
 
     if result.status == mode_lock.ERROR:
-        await _say(chat_id, msg_id, "<blockquote>⚠️ I couldn't verify your companion mode right now, so nothing was changed. Please try again in a moment.</blockquote>", None, sess)
+        await _say(
+            chat_id,
+            msg_id,
+            "<blockquote>⚠️ I couldn't verify your companion mode right now, so nothing was changed. Please try again in a moment.</blockquote>",
+            None,
+            sess,
+        )
         return True
 
     if result.status == mode_lock.DENIED:
         held_icon, held_label = _mode_badge((result.lock or {}).get("mode", "assistant"))
         await _say(
-            chat_id, msg_id,
+            chat_id,
+            msg_id,
             (
                 f"<blockquote>🔒 <b>Companion Mode Lock:</b> {held_icon} <b>{held_label}</b> is already active, "
                 f"so no other chat can start {label}. Only one companion mode can be active at a time.</blockquote>\n"
@@ -1444,7 +1465,9 @@ async def _activate_companion(chat_id: int, msg_id: int, user_id: int, target_mo
         return True
 
     if result.status == mode_lock.ALREADY_ACTIVE and sess and sess.get("companion"):
-        await _say(chat_id, msg_id, f"<blockquote>{icon} <b>{label}</b> is already active in this chat.</blockquote>", _companion_buttons(), sess)
+        await _say(
+            chat_id, msg_id, f"<blockquote>{icon} <b>{label}</b> is already active in this chat.</blockquote>", _companion_buttons(), sess
+        )
         return True
 
     await mode_manager.clear_all_modes(chat_id, user_id)
@@ -1476,7 +1499,6 @@ async def _send_companion_banner(chat_id: int, msg_id: int | None, sess: dict, f
 
 
 async def resume_companion(chat_id: int, msg_id: int | None, user_id: int) -> bool:
-    """Re-attach the user's chat to the companion that already holds the lock."""
     lock = await mode_lock.get_active(user_id)
     if not lock or not _is_private_chat(chat_id, user_id):
         return False
@@ -1489,7 +1511,6 @@ async def resume_companion(chat_id: int, msg_id: int | None, user_id: int) -> bo
 
 
 async def release_companion(chat_id: int, user_id: int) -> bool:
-    """Release the exclusive lock (history is kept) and return this chat to a fresh Assistant chat."""
     released = await mode_lock.release(user_id)
     key = (int(chat_id), int(user_id))
     sess = ai_sessions.get(key)
@@ -1516,14 +1537,14 @@ async def handle_mode_command(chat_id: int, msg: dict, user_id: int, command: st
             released = await release_companion(chat_id, user_id)
             text = (
                 "<blockquote>🔓 Companion mode <b>released</b>. Your companion history is kept and you can activate a mode again anytime.</blockquote>"
-                if released else "<blockquote>ℹ️ No companion mode is active right now.</blockquote>"
+                if released
+                else "<blockquote>ℹ️ No companion mode is active right now.</blockquote>"
             )
             await send_message(chat_id, text, parse_mode="HTML", reply_to_message_id=msg_id)
             if released:
                 await _init_session(chat_id, msg_id, user_id, send_banner=True)
             return True
 
-        # /assistant
         if sess and sess.get("companion"):
             await release_companion(chat_id, user_id)
             await _init_session(chat_id, msg_id, user_id, send_banner=True)
@@ -1536,7 +1557,6 @@ async def handle_mode_command(chat_id: int, msg: dict, user_id: int, command: st
 
 
 async def handle_checkin_command(chat_id: int, msg: dict, user_id: int, arg: str) -> bool:
-    """Legacy ``/checkin on|off`` - now a shortcut for the active companion's proactive switch."""
     if not _is_private_chat(chat_id, user_id):
         return False
     msg_id = msg["message_id"]
@@ -1545,7 +1565,8 @@ async def handle_checkin_command(chat_id: int, msg: dict, user_id: int, arg: str
         await send_message(
             chat_id,
             "<blockquote>💬 Proactive check-ins belong to an active companion. Start <code>/girlfriend</code> or <code>/boyfriend</code> first, then use <code>/companion</code> for settings.</blockquote>",
-            parse_mode="HTML", reply_to_message_id=msg_id,
+            parse_mode="HTML",
+            reply_to_message_id=msg_id,
         )
         return True
     mode = lock["mode"]
@@ -1558,15 +1579,24 @@ async def handle_checkin_command(chat_id: int, msg: dict, user_id: int, arg: str
         s.blocked = False
     else:
         state = "ON" if s.proactive_enabled else "OFF"
-        await send_message(chat_id, f"<blockquote>💬 Proactive messages are <b>{state}</b>. Use <code>/checkin on</code> or <code>/checkin off</code>, or <code>/companion</code> for all options.</blockquote>", parse_mode="HTML", reply_to_message_id=msg_id)
+        await send_message(
+            chat_id,
+            f"<blockquote>💬 Proactive messages are <b>{state}</b>. Use <code>/checkin on</code> or <code>/checkin off</code>, or <code>/companion</code> for all options.</blockquote>",
+            parse_mode="HTML",
+            reply_to_message_id=msg_id,
+        )
         return True
     await cp_settings.save(user_id, mode, s)
-    await send_message(chat_id, f"<blockquote>{'🔔 Proactive messages turned <b>ON</b>.' if s.proactive_enabled else '🔕 Proactive messages turned <b>OFF</b>.'}</blockquote>", parse_mode="HTML", reply_to_message_id=msg_id)
+    await send_message(
+        chat_id,
+        f"<blockquote>{'🔔 Proactive messages turned <b>ON</b>.' if s.proactive_enabled else '🔕 Proactive messages turned <b>OFF</b>.'}</blockquote>",
+        parse_mode="HTML",
+        reply_to_message_id=msg_id,
+    )
     return True
 
 
 def start_proactive_loop():
-    """Backward-compatible hook: the engine is started by the web server lifecycle."""
     engine = get_engine()
     if engine is not None:
         asyncio.get_running_loop().create_task(engine.start())
@@ -1579,12 +1609,21 @@ async def stop_proactive_loop():
 
 
 async def _companion_prompt(user_id: int, mode: str, user_text: str, prefs: dict) -> str:
-    """System-prompt block for a companion reply (also records activity + sleep-nudge decision)."""
     engine = get_engine()
-    ctx = await engine.on_user_message(user_id, mode, user_text) if engine else None
-    settings = ctx.settings if ctx else await cp_settings.load(user_id, mode)
-    facts = await cp_memory.load_facts(user_id, mode)
-    doc = await cp_history.load(user_id, mode)
+    if engine:
+        ctx, facts, doc = await asyncio.gather(
+            engine.on_user_message(user_id, mode, user_text),
+            cp_memory.load_facts(user_id, mode),
+            cp_history.load(user_id, mode),
+        )
+        settings = ctx.settings
+    else:
+        ctx = None
+        settings, facts, doc = await asyncio.gather(
+            cp_settings.load(user_id, mode),
+            cp_memory.load_facts(user_id, mode),
+            cp_history.load(user_id, mode),
+        )
     return build_companion_prompt(
         mode,
         tone=settings.tone,
@@ -1602,7 +1641,6 @@ async def _companion_prompt(user_id: int, mode: str, user_text: str, prefs: dict
 
 
 async def _summarize_history(previous_summary: str, old_messages: list) -> str:
-    """Fold older companion messages into a short rolling summary (best-effort)."""
     transcript = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in old_messages)[:6000]
     system = (
         "Summarize the conversation below in under 120 words as neutral third-person notes about the user's "
@@ -1614,7 +1652,6 @@ async def _summarize_history(previous_summary: str, old_messages: list) -> str:
 
 
 def _cp_hooks() -> dict:
-    """Callables the companion menu needs from this module (avoids a circular import)."""
     return {
         "resume": resume_companion,
         "release": release_companion,
@@ -1624,5 +1661,4 @@ def _cp_hooks() -> dict:
 
 
 def companion_hooks() -> dict:
-    """Public accessor used by the router for /companion."""
     return _cp_hooks()
