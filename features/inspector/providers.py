@@ -1,18 +1,6 @@
-"""Lookup orchestration: Pyrogram first, existing Bot-API/cache system second.
-
-Order of attempts
------------------
-1. Pyrogram (MTProto user session) - authoritative when it returns a complete profile.
-2. Existing system (Bot API ``getChat`` + saved-profile cache + any profile the caller already
-   has, e.g. the replied-to user) - used when Pyrogram is unconfigured, fails, times out,
-   is rate limited, cannot resolve the target, or returns incomplete data.
-
-Merging never lets an empty/missing fallback value overwrite a real Pyrogram value; explicit
-``False`` is a real value. Registration dates are NEVER estimated: the only possible source
-is Pyrogram's ``registration_month`` (see ``pyro_service``); otherwise ``Unavailable``.
-"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import defaultdict, deque
@@ -28,6 +16,7 @@ logger = logging.getLogger("synva")
 
 REGISTRATION_UNAVAILABLE = "Unavailable"
 _DROPPED_KEYS = ("est_reg", "est_registration", "estimated_registration")
+_PYRO_HARD_CAP_SEC = 8.0
 
 
 @dataclass
@@ -53,85 +42,138 @@ def merge_profiles(primary: dict | None, fallback: dict | None) -> dict:
 
 
 def registration_text(profile: dict | None) -> str:
-    """What to display for the registration date: a real Telegram-reported value or 'Unavailable'."""
     value = (profile or {}).get("registration_month")
     return str(value) if value else REGISTRATION_UNAVAILABLE
 
 
-# ------------------------------------------------------------------ rate limit
 _hits: dict[int, deque] = defaultdict(deque)
 
 
 def allow_lookup(user_id: int, now: float | None = None) -> bool:
-    """Sliding-window limiter so one user cannot burn the shared MTProto session."""
     now = time.monotonic() if now is None else now
-    q = _hits[int(user_id)]
+    uid = int(user_id)
+    q = _hits[uid]
     while q and now - q[0] > 60:
         q.popleft()
     if len(q) >= config.LOOKUP_USER_LIMIT_PER_MIN:
         return False
     q.append(now)
     if len(_hits) > 5000:
-        _hits.clear()
+        stale = [k for k, dq in _hits.items() if not dq or (now - dq[-1] > 60)]
+        for k in stale:
+            _hits.pop(k, None)
     return True
 
 
-# ------------------------------------------------------------------ existing system
-async def legacy_lookup(norm: tuple[str, str | int], seed: dict | None = None) -> dict:
-    """The pre-existing lookup path, unchanged in behaviour: Bot API getChat + cache."""
+async def _pyro_lookup_fast(service: ps.PyroService, target: str | int) -> ps.PyroResult:
+    try:
+        return await asyncio.wait_for(service.lookup(target), timeout=_PYRO_HARD_CAP_SEC)
+    except asyncio.TimeoutError:
+        return ps.PyroResult(error="timeout")
+    except Exception as exc:
+        logger.warning("Pyrogram provider error: %s", config.redact_secret(repr(exc)))
+        return ps.PyroResult(error="provider_exception")
+
+
+async def _bot_api_get_chat(norm: tuple[str, str | int]) -> dict:
     kind, value = norm
-    cached: dict | None
-    if kind == "username":
-        target = f"@{value}"
-        res = await tg_api("getChat", {"chat_id": target})
-        cached = await database.lookup_user_by_username(target)
-    else:
-        res = await tg_api("getChat", {"chat_id": int(value)})
-        cached = await database.lookup_user_by_id(int(value))
-    merged: dict = {k: v for k, v in dict(cached or {}).items() if k not in _DROPPED_KEYS}
-    for k, v in (seed or {}).items():
-        if not _empty(v) and k not in _DROPPED_KEYS:
-            merged[k] = v
-    if res and res.get("ok"):
-        merged.update({k: v for k, v in res["result"].items() if v is not None})
-    return merged
+    target: Any = f"@{value}" if kind == "username" else int(value)
+    res = await tg_api("getChat", {"chat_id": target})
+    if res and res.get("ok") and isinstance(res.get("result"), dict):
+        return {k: v for k, v in res["result"].items() if v is not None and k not in _DROPPED_KEYS}
+    return {}
 
 
-# ------------------------------------------------------------------ orchestration
-async def inspect(identifier: str | int, seed: dict | None = None, *, persist: bool = True) -> InspectResult:
-    """Resolve *identifier* using Pyrogram first and the existing system as fallback."""
+async def _db_backup_lookup(norm: tuple[str, str | int]) -> dict:
+    kind, value = norm
+    cached = (
+        await database.lookup_user_by_username(f"@{value}")
+        if kind == "username"
+        else await database.lookup_user_by_id(int(value))
+    )
+    if not isinstance(cached, dict):
+        return {}
+    return {k: v for k, v in cached.items() if k not in _DROPPED_KEYS and not _empty(v)}
+
+
+async def legacy_lookup(norm: tuple[str, str | int], seed: dict | None = None) -> dict:
+    bot_prof, db_prof = await asyncio.gather(_bot_api_get_chat(norm), _db_backup_lookup(norm))
+    merged = merge_profiles(seed, db_prof)
+    return merge_profiles(bot_prof, merged)
+
+
+async def inspect(
+    identifier: str | int,
+    seed: dict | None = None,
+    *,
+    persist: bool = True,
+    use_pyro: bool = True,
+    bot_api_done: bool = False,
+    preloaded_db: dict | None = None,
+) -> InspectResult:
+    """Parallel 3-tier waterfall: Pyrogram (1) > Bot API + seed (2) > Database backup (3)."""
     out = InspectResult()
     norm = ps.normalize_identifier(identifier)
     if norm is None:
         return out
 
-    pyro_profile: dict = {}
     service = ps.get_service()
-    if service.configured:
-        try:
-            pr = await service.lookup(identifier)
-        except Exception as exc:  # the provider must never break the command
-            logger.warning("Pyrogram provider crashed: %s", config.redact_secret(repr(exc)))
-            pr = ps.PyroResult(error="provider_exception")
+    pyro_can_run = use_pyro and service.configured and service.available
+
+    pyro_task = _pyro_lookup_fast(service, identifier) if pyro_can_run else None
+    bot_task = None if bot_api_done else _bot_api_get_chat(norm)
+    db_task = None if preloaded_db is not None else _db_backup_lookup(norm)
+
+    coros: dict[str, Any] = {}
+    if pyro_task is not None:
+        coros["pyro"] = pyro_task
+    if bot_task is not None:
+        coros["bot"] = bot_task
+    if db_task is not None:
+        coros["db"] = db_task
+
+    results_map: dict[str, Any] = {}
+    if coros:
+        keys = list(coros.keys())
+        vals = await asyncio.gather(*(coros[k] for k in keys), return_exceptions=True)
+        for k, v in zip(keys, vals):
+            results_map[k] = None if isinstance(v, BaseException) else v
+
+    pyro_profile: dict = {}
+    pr = results_map.get("pyro")
+    if isinstance(pr, ps.PyroResult):
         out.pyro_error = pr.error
         if pr.ok and pr.profile:
             pyro_profile = pr.profile
             out.sources.append("pyrogram")
 
-    fallback_profile: dict = {}
-    if not (pyro_profile and ps.is_complete(pyro_profile)):
-        try:
-            fallback_profile = await legacy_lookup(norm, seed)
-        except Exception as exc:
-            logger.warning("Fallback lookup failed: %s", config.redact_secret(repr(exc)))
-        if fallback_profile:
-            out.sources.append("bot_api_cache")
+    bot_profile: dict = results_map.get("bot") or {}
+    if bot_profile:
+        out.sources.append("bot_api")
 
-    merged = merge_profiles(pyro_profile, fallback_profile)
-    # `registration_month` is only ever written by the Pyrogram path (a real Telegram field);
-    # a cached copy from an earlier real lookup is therefore still genuine data.
+    db_profile: dict = preloaded_db if preloaded_db is not None else (results_map.get("db") or {})
+    if db_profile:
+        out.sources.append("database")
+
+    # If lookup was by numeric id and Pyrogram missed it, retry once if Bot API/DB gave a @username.
+    if not pyro_profile and pyro_can_run and norm[0] == "id":
+        resolved_uname = (bot_profile.get("username") or (seed or {}).get("username") or db_profile.get("username") or "").lstrip("@")
+        if resolved_uname:
+            pr2 = await _pyro_lookup_fast(service, f"@{resolved_uname}")
+            if pr2.ok and pr2.profile:
+                pyro_profile = pr2.profile
+                out.pyro_error = ""
+                out.sources.append("pyrogram")
+
+    # Merge order: Database backup (base) < Seed < Bot API < Pyrogram (authoritative).
+    merged = merge_profiles(seed, db_profile)
+    merged = merge_profiles(bot_profile, merged)
+    merged = merge_profiles(pyro_profile, merged)
+
     out.profile = merged
     out.found = bool(merged.get("id") or merged.get("user_id"))
-    if out.found and persist:
+
+    if out.found and persist and database.is_human_user(merged):
         spawn(database.save_user(dict(merged)), name="save-inspected-user")
+
     return out
