@@ -1544,18 +1544,18 @@ async def _activate_companion(chat_id: int, msg_id: int, user_id: int, target_mo
         return True
 
     if result.status == mode_lock.DENIED:
-        held_icon, held_label = _mode_badge((result.lock or {}).get("mode", "assistant"))
+        held_mode = (result.lock or {}).get("mode", "girlfriend")
+        held_icon, held_label = _mode_badge(held_mode)
         await _say(
             chat_id,
             msg_id,
             (
-                f"<blockquote>🔒 <b>Companion Mode Lock:</b> {held_icon} <b>{held_label}</b> is already active, "
-                f"so no other chat can start {label}. Only one companion mode can be active at a time.</blockquote>\n"
-                "<blockquote>Resume it, or release it first to switch.</blockquote>"
+                f"<blockquote>{held_icon} <b>{held_label} is currently ON.</b>\n"
+                f"You can't run <b>{label}</b> at the same time. Turn it off first to switch, or keep your current chat.</blockquote>"
             ),
             ui.keyboard(
-                [ui.primary(f"▶️ Resume {held_label}", "ais_cp_resume")],
-                [ui.primary("🔓 Release Mode", "ais_cp_release")],
+                [ui.primary(f"{held_icon} Keep {held_label}", "ais_cp_resume")],
+                [ui.danger("🔄 Turn Off & Switch", "ais_cp_release")],
             ),
             sess,
         )
