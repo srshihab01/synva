@@ -1,9 +1,12 @@
+import asyncio
 import html
 import json
+import logging
 import re
 import secrets
 
 from core import config, database
+from core.tasks import spawn
 from core.telegram_api import (
     copy_button,
     reply_params,
@@ -12,10 +15,11 @@ from core.telegram_api import (
     send_message,
     tg_api,
 )
-from core.tasks import spawn
 from features.inspector import providers, pyro_service
 from features.media.tools import stylize_text
 from features.vault import manager as vault_mgr
+
+logger = logging.getLogger("synva")
 
 
 def extract_utf16_entity(text: str, offset: int, length: int) -> str:
@@ -37,7 +41,8 @@ def extract_forward_block(msg: dict) -> str:
         otype = origin.get("type")
         if otype == "user":
             u = origin.get("sender_user", {})
-            spawn(database.save_user(u))
+            if database.is_human_user(u):
+                spawn(database.save_user(u))
             f_id = u.get("id", "N/A")
             f_name = u.get("first_name", "User")
             f_type = "User"
@@ -49,7 +54,6 @@ def extract_forward_block(msg: dict) -> str:
             f_type = "Hidden User"
         elif otype == "chat":
             c = origin.get("sender_chat", {})
-            spawn(database.save_user(c))
             f_id = c.get("id", "N/A")
             f_name = c.get("title", "Group")
             f_type = "Group"
@@ -57,7 +61,6 @@ def extract_forward_block(msg: dict) -> str:
                 f_extra = f"\n├─ 🏷️ Handle: @{html.escape(c['username'])}"
         elif otype == "channel":
             c = origin.get("chat", {})
-            spawn(database.save_user(c))
             f_id = c.get("id", "N/A")
             f_name = c.get("title", "Channel")
             f_type = "Channel"
@@ -67,7 +70,8 @@ def extract_forward_block(msg: dict) -> str:
                 f_extra += f"\n├─ 🧾 Post ID: <code>{origin['message_id']}</code>"
     elif msg.get("forward_from"):
         u = msg["forward_from"]
-        spawn(database.save_user(u))
+        if database.is_human_user(u):
+            spawn(database.save_user(u))
         f_id = u.get("id", "N/A")
         f_name = u.get("first_name", "User")
         f_type = "User"
@@ -75,7 +79,6 @@ def extract_forward_block(msg: dict) -> str:
             f_extra = f"\n├─ 🏷️ Handle: @{html.escape(u['username'])}"
     elif msg.get("forward_from_chat"):
         c = msg["forward_from_chat"]
-        spawn(database.save_user(c))
         f_id = c.get("id", "N/A")
         f_name = c.get("title", "Channel/Group")
         f_type = c.get("type", "Chat").title()
@@ -94,17 +97,21 @@ def extract_forward_block(msg: dict) -> str:
     )
 
 
-async def resolve_premium_status(user_id: int, chat_id: int, chat_info: dict):
-    cached = await database.lookup_user_by_id(user_id)
+async def resolve_premium_status(user_id: int, chat_id: int, chat_info: dict, *, cached: dict | None = None):
     if cached and cached.get("is_premium") is not None:
         return cached["is_premium"]
 
-    for target_chat in dict.fromkeys((config.VERIFY_CHANNEL, chat_id)):
+    targets = [config.VERIFY_CHANNEL] if config.VERIFY_CHANNEL else []
+    if int(chat_id) < 0:
+        targets.append(chat_id)
+
+    for target_chat in dict.fromkeys(targets):
         mem_res = await tg_api("getChatMember", {"chat_id": target_chat, "user_id": user_id})
         if mem_res and mem_res.get("ok"):
             mem_user = mem_res.get("result", {}).get("user")
             if mem_user:
-                spawn(database.save_user(mem_user))
+                if database.is_human_user(mem_user):
+                    spawn(database.save_user(mem_user))
                 if "is_premium" in mem_user:
                     return bool(mem_user["is_premium"])
                 return False
@@ -116,17 +123,28 @@ async def resolve_premium_status(user_id: int, chat_id: int, chat_info: dict):
 
 def format_profile_card(title: str, profile: dict) -> tuple:
     uid = profile.get("id") or profile.get("user_id") or "N/A"
-    first_name = profile.get("first_name") or profile.get("title") or ""
-    last_name = profile.get("last_name") or ""
+    first_name = str(profile.get("first_name") or profile.get("title") or "")
+    last_name = str(profile.get("last_name") or "")
     full_name = f"{first_name} {last_name}".strip() or "Hidden Name"
-    username = profile.get("username") or ""
+    username = str(profile.get("username") or "").lstrip("@").strip()
     lang = profile.get("language_code") or "N/A"
-    bio = profile.get("bio") or profile.get("description") or ""
-    ctype = (profile.get("type") or "private").title()
+    bio = str(profile.get("bio") or profile.get("description") or "")
+    ctype = str(profile.get("type") or "private").title()
     prem = profile.get("is_premium")
     prem_str = "✅" if prem is True else ("❌" if prem is False else "🔒 Private")
     reg_text = providers.registration_text(profile)
-    flags = [label for key, label in (("is_bot", "🤖 Bot"), ("is_verified", "✔️ Verified"), ("is_scam", "⚠️ Scam"), ("is_fake", "⚠️ Fake"), ("is_restricted", "🚫 Restricted"), ("is_deleted", "👻 Deleted")) if profile.get(key) is True]
+    flags = [
+        label
+        for key, label in (
+            ("is_bot", "🤖 Bot"),
+            ("is_verified", "✔️ Verified"),
+            ("is_scam", "⚠️ Scam"),
+            ("is_fake", "⚠️ Fake"),
+            ("is_restricted", "🚫 Restricted"),
+            ("is_deleted", "👻 Deleted"),
+        )
+        if profile.get(key) is True
+    ]
     flags_line = f"\n├─ 🚩 Flags: {' · '.join(flags)}" if flags else ""
 
     name_html = (
@@ -166,6 +184,57 @@ def format_profile_card(title: str, profile: dict) -> tuple:
         buttons.append([{"text": btn_text, "url": f"https://t.me/{username}", "style": "primary"}])
     buttons.append([config.CLOSE_BUTTON])
     return card, buttons
+
+
+async def _deliver_profile_card(
+    chat_id: int,
+    msg_id: int,
+    status_msg_id: int | None,
+    card: str,
+    buttons: list,
+    photo_id: str | None = None,
+) -> None:
+    markup = {"inline_keyboard": buttons}
+    if photo_id and len(card) <= 1024:
+        await send_chat_action(chat_id, "upload_photo")
+        p_res = await tg_api(
+            "sendPhoto",
+            {
+                "chat_id": chat_id,
+                "photo": photo_id,
+                "caption": card,
+                "parse_mode": "HTML",
+                "reply_parameters": reply_params(msg_id),
+                "reply_markup": markup,
+            },
+        )
+        if p_res and p_res.get("ok"):
+            if status_msg_id:
+                await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+            return
+
+    if status_msg_id:
+        edit_res = await tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": status_msg_id,
+                "text": card,
+                "parse_mode": "HTML",
+                "reply_markup": markup,
+            },
+        )
+        if edit_res and edit_res.get("ok"):
+            return
+        await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+
+    await send_message(
+        chat_id,
+        card,
+        parse_mode="HTML",
+        reply_markup=markup,
+        reply_to_message_id=msg_id,
+    )
 
 
 async def handle_inline_query(iq: dict):
@@ -376,7 +445,7 @@ async def handle_info_command(chat_id: int, msg_id: int, msg: dict):
     t_user = f"@{html.escape(t_from['username'])}" if t_from.get("username") else "N/A"
     t_lang = html.escape(t_from.get("language_code") or "N/A")
     fwd_block = extract_forward_block(target_msg)
-    cached_sender = await database.lookup_user_by_id(t_id) if isinstance(t_id, int) else None
+    cached_sender = await database.lookup_user_by_id(t_id) if (isinstance(t_id, int) and not t_from.get("is_bot")) else None
     reg_text = providers.registration_text(cached_sender)
     info_text = (
         f"<blockquote>🔎 <b>Message Inspector</b></blockquote>\n"
@@ -434,13 +503,13 @@ async def handle_json_command(chat_id: int, msg_id: int, msg: dict):
 async def _send_profile(chat_id: int, msg_id: int, title: str, profile: dict, photo_bytes: bytes | None = None) -> None:
     card, buttons = format_profile_card(title, profile)
     markup = {"inline_keyboard": buttons}
-    if photo_bytes:
+    if photo_bytes and len(card) <= 1024:
         await send_chat_action(chat_id, "upload_photo")
         res = await send_file_bytes("sendPhoto", "photo", chat_id, photo_bytes, "profile.jpg", "image/jpeg", caption=card, reply_to_message_id=msg_id, reply_markup=markup)
         if res and res.get("ok"):
             return
     photo_id = profile.get("photo_id")
-    if photo_id:
+    if photo_id and len(card) <= 1024:
         await send_chat_action(chat_id, "upload_photo")
         p_res = await tg_api(
             "sendPhoto",
@@ -459,16 +528,12 @@ async def _send_profile(chat_id: int, msg_id: int, title: str, profile: dict, ph
 
 
 async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
-    """``/id @username`` | ``/id username`` | ``/id 123456789`` | reply + ``/id``.
-
-    Pyrogram (MTProto) is tried first; the original Bot-API/cache system is the fallback.
-    """
     args = text.split()
     requester = (msg.get("from") or {}).get("id") or chat_id
     reply = msg.get("reply_to_message")
     if reply and not (len(args) > 1):
         r_user = reply.get("from") or {}
-        raw_target: str | int | None = r_user.get("id")
+        raw_target: str | int | None = f"@{r_user['username']}" if r_user.get("username") else r_user.get("id")
         seed = {k: v for k, v in r_user.items() if k in ("id", "first_name", "last_name", "username", "is_bot", "is_premium", "language_code") and v is not None}
     elif len(args) > 1:
         raw_target, seed = args[1], {}
@@ -481,7 +546,9 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
         await send_message(
             chat_id,
             "<blockquote>⚠️ <b>Invalid target.</b> Use <code>/id @username</code>, <code>/id username</code> or <code>/id 123456789</code>.</blockquote>",
-            parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]}, reply_to_message_id=msg_id,
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
         )
         return
     if not providers.allow_lookup(requester):
@@ -499,7 +566,9 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
                 f"<blockquote>Could not resolve this account right now (it may be private, deleted or unknown to the lookup service).\n"
                 f"💡 Use <b>/user</b> or <b>/chat</b> to inspect any private user or group.</blockquote>"
             ),
-            parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]}, reply_to_message_id=msg_id,
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
+            reply_to_message_id=msg_id,
         )
         return
 
@@ -511,25 +580,94 @@ async def handle_id_command(chat_id: int, msg_id: int, msg: dict, text: str):
 
 async def handle_shared_users(chat_id: int, msg_id: int, msg: dict):
     shared_obj = None
-    if msg.get("users_shared") and msg["users_shared"].get("users"):
-        shared_obj = msg["users_shared"]["users"][0]
+    users_shared = msg.get("users_shared") or {}
+    req_id = users_shared.get("request_id") or (msg.get("user_shared") or {}).get("request_id")
+    if users_shared.get("users"):
+        shared_obj = users_shared["users"][0]
+    elif users_shared.get("user_ids"):
+        shared_obj = {"user_id": users_shared["user_ids"][0]}
     elif msg.get("user_shared"):
         shared_obj = {"user_id": msg["user_shared"].get("user_id")}
 
+    is_bot_req = req_id == 102
+    loading_text = "<blockquote>🤖 <b>Loading bot profile...</b></blockquote>" if is_bot_req else "<blockquote>🔎 <b>Loading user profile...</b></blockquote>"
+
     status_res = await send_message(
         chat_id,
-        "<blockquote>🔎 <b>Loading user profile...</b></blockquote>",
+        loading_text,
         parse_mode="HTML",
         reply_markup=config.HIDE_KEYBOARD,
         reply_to_message_id=msg_id,
     )
     status_msg_id = status_res["result"]["message_id"] if (status_res and status_res.get("ok")) else None
 
-    if shared_obj and shared_obj.get("user_id"):
-        shared_user_id = shared_obj["user_id"]
+    if not shared_obj or not shared_obj.get("user_id"):
+        err_html = "<blockquote>❌ <b>Could not read the selected profile.</b> Please try again.</blockquote>"
+        if status_msg_id:
+            await tg_api(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": status_msg_id,
+                    "text": err_html,
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": [[config.CLOSE_BUTTON]]},
+                },
+            )
+        else:
+            await send_message(chat_id, err_html, parse_mode="HTML", reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]}, reply_to_message_id=msg_id)
+        return
+
+    shared_user_id = int(shared_obj["user_id"])
+    photo_list = shared_obj.get("photo") or []
+    shared_photo_id = photo_list[-1].get("file_id") if photo_list else None
+    profile_data: dict = {
+        "id": shared_user_id,
+        "first_name": shared_obj.get("first_name") or "",
+        "last_name": shared_obj.get("last_name") or "",
+        "username": shared_obj.get("username") or None,
+        "photo_id": shared_photo_id,
+        "type": "private",
+    }
+    if is_bot_req:
+        profile_data["is_bot"] = True
+
+    card_title = "Shared Bot Info" if is_bot_req else "Shared User Info"
+
+    try:
         await send_chat_action(chat_id, "typing")
-        existing = await database.lookup_user_by_id(shared_user_id) or {}
-        res = await tg_api("getChat", {"chat_id": shared_user_id})
+        if is_bot_req:
+            # Bots are always easy to fetch via live API and are never saved to user backup DB.
+            res = await tg_api("getChat", {"chat_id": shared_user_id})
+            chat_info = res["result"] if (res and res.get("ok")) else {}
+            seed_bot = {
+                **profile_data,
+                **{k: v for k, v in chat_info.items() if v is not None},
+                "id": shared_user_id,
+                "is_bot": True,
+                "type": "private",
+            }
+            uname_bot = str(seed_bot.get("username") or "").lstrip("@")
+            inspected = await providers.inspect(
+                f"@{uname_bot}" if uname_bot else shared_user_id,
+                seed=seed_bot,
+                persist=False,
+                use_pyro=bool(uname_bot),
+                bot_api_done=True,
+                preloaded_db={},
+            )
+            profile_data = inspected.profile or seed_bot
+            photo_id = profile_data.get("photo_id") or shared_photo_id
+            card, buttons = format_profile_card("Shared Bot Info", profile_data)
+            await _deliver_profile_card(chat_id, msg_id, status_msg_id, card, buttons, photo_id=photo_id)
+            return
+
+        # Human user: run DB backup lookup + live Bot API getChat concurrently.
+        existing, res = await asyncio.gather(
+            database.lookup_user_by_id(shared_user_id),
+            tg_api("getChat", {"chat_id": shared_user_id}),
+        )
+        existing = existing or {}
         chat_info = res["result"] if (res and res.get("ok")) else {}
 
         first_name = chat_info.get("first_name") or shared_obj.get("first_name") or existing.get("first_name") or ""
@@ -537,101 +675,103 @@ async def handle_shared_users(chat_id: int, msg_id: int, msg: dict):
         username = chat_info.get("username") or shared_obj.get("username") or existing.get("username") or ""
         bio = chat_info.get("bio") or existing.get("bio") or ""
         lang = existing.get("language_code") or "N/A"
-        photo_list = shared_obj.get("photo") or []
-        photo_id = photo_list[-1].get("file_id") if photo_list else existing.get("photo_id")
+        photo_id = shared_photo_id or existing.get("photo_id")
 
-        prem_val = await resolve_premium_status(shared_user_id, chat_id, chat_info)
-        if prem_val is None and "is_premium" in existing:
-            prem_val = existing["is_premium"]
+        prem_val = await resolve_premium_status(shared_user_id, chat_id, chat_info, cached=existing)
 
-        profile_data = {
+        seed_user = {
             "id": shared_user_id,
             "first_name": first_name,
             "last_name": last_name,
             "username": username or None,
             "language_code": None if lang == "N/A" else lang,
             "is_premium": prem_val,
-            "is_bot": existing.get("is_bot"),
+            "is_bot": False,
             "bio": bio,
             "photo_id": photo_id,
             "registration_month": existing.get("registration_month"),
             "type": "private",
         }
 
-        inspected = await providers.inspect(shared_user_id, seed=profile_data, persist=False)
-        profile_data = providers.merge_profiles(inspected.profile, profile_data)
-        card, buttons = format_profile_card("Shared User Info", profile_data)
-
-        log_text = (
-            f"<blockquote>👤 <b>User Profile Logged</b></blockquote>\n"
-            f"<blockquote>┌─ 🆔 ID: <code>{shared_user_id}</code>\n"
-            f"├─ 👤 Name: <code>{html.escape((first_name + ' ' + last_name).strip() or 'Hidden')}</code>\n"
-            f"└─ 🏷️ User: {'@' + html.escape(username) if username else 'None'}</blockquote>"
+        lookup_target: str | int = f"@{str(username).lstrip('@')}" if username else shared_user_id
+        inspected = await providers.inspect(
+            lookup_target,
+            seed=seed_user,
+            persist=False,
+            bot_api_done=True,
+            preloaded_db=existing,
         )
-        await database.save_user(profile_data, log_to_group_text=log_text)
+        profile_data = inspected.profile or seed_user
+        photo_id = profile_data.get("photo_id") or photo_id
+        is_bot_detected = bool(profile_data.get("is_bot"))
+        card_title = "Shared Bot Info" if is_bot_detected else "Shared User Info"
+        card, buttons = format_profile_card(card_title, profile_data)
 
-        if photo_id:
-            await send_chat_action(chat_id, "upload_photo")
-            p_res = await tg_api(
-                "sendPhoto",
-                {
-                    "chat_id": chat_id,
-                    "photo": photo_id,
-                    "caption": card,
-                    "parse_mode": "HTML",
-                    "reply_parameters": reply_params(msg_id),
-                    "reply_markup": {"inline_keyboard": buttons},
-                },
+        if not is_bot_detected:
+            log_name = (f"{profile_data.get('first_name', '')} {profile_data.get('last_name', '')}").strip() or "Hidden"
+            log_uname = profile_data.get("username")
+            log_text = (
+                f"<blockquote>👤 <b>User Profile Logged</b></blockquote>\n"
+                f"<blockquote>┌─ 🆔 ID: <code>{shared_user_id}</code>\n"
+                f"├─ 👤 Name: <code>{html.escape(log_name)}</code>\n"
+                f"└─ 🏷️ User: {'@' + html.escape(log_uname) if log_uname else 'None'}</blockquote>"
             )
-            if p_res and p_res.get("ok"):
-                if status_msg_id:
-                    await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
-                return
+            spawn(database.save_user(dict(profile_data), log_to_group_text=log_text))
 
-        if status_msg_id:
-            await tg_api(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": status_msg_id,
-                    "text": card,
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": buttons},
-                },
-            )
-        else:
-            await send_message(
-                chat_id,
-                card,
-                parse_mode="HTML",
-                reply_markup={"inline_keyboard": buttons},
-                reply_to_message_id=msg_id,
-            )
+        await _deliver_profile_card(chat_id, msg_id, status_msg_id, card, buttons, photo_id=photo_id)
+    except Exception as exc:
+        logger.warning("handle_shared_users fallback for %s: %s", shared_user_id, config.redact_secret(repr(exc)))
+        card, buttons = format_profile_card(card_title, profile_data)
+        await _deliver_profile_card(chat_id, msg_id, status_msg_id, card, buttons, photo_id=None)
 
 
 async def handle_shared_chat(chat_id: int, msg_id: int, msg: dict):
     cs = msg["chat_shared"]
     shared_chat_id = cs.get("chat_id")
+    is_channel = cs.get("request_id") == 202
+    loading_text = "<blockquote>📢 <b>Loading channel profile...</b></blockquote>" if is_channel else "<blockquote>👥 <b>Loading group profile...</b></blockquote>"
+    card_title = "Shared Channel Info" if is_channel else "Shared Group Info"
+
     status_res = await send_message(
         chat_id,
-        "<blockquote>🔎 <b>Loading chat details...</b></blockquote>",
+        loading_text,
         parse_mode="HTML",
         reply_markup=config.HIDE_KEYBOARD,
         reply_to_message_id=msg_id,
     )
     status_msg_id = status_res["result"]["message_id"] if (status_res and status_res.get("ok")) else None
 
-    if shared_chat_id:
+    if not shared_chat_id:
+        err_html = "<blockquote>❌ <b>Could not read the selected chat.</b> Please try again.</blockquote>"
+        if status_msg_id:
+            await tg_api(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": status_msg_id,
+                    "text": err_html,
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": [[config.CLOSE_BUTTON]]},
+                },
+            )
+        return
+
+    profile_data = {
+        "id": shared_chat_id,
+        "first_name": cs.get("title") or "Hidden Chat",
+        "username": cs.get("username") or None,
+        "type": "channel" if is_channel else "group",
+    }
+    try:
         await send_chat_action(chat_id, "typing")
-        existing = await database.lookup_user_by_id(shared_chat_id) or {}
         res = await tg_api("getChat", {"chat_id": shared_chat_id})
         chat_info = res["result"] if (res and res.get("ok")) else {}
-        title = chat_info.get("title") or cs.get("title") or existing.get("first_name") or "Hidden Chat"
-        username = chat_info.get("username") or cs.get("username") or existing.get("username") or ""
-        ctype = chat_info.get("type") or ("channel" if cs.get("request_id") == 202 else "group")
-        desc = chat_info.get("description") or existing.get("bio") or ""
+        title = chat_info.get("title") or cs.get("title") or "Hidden Chat"
+        username = chat_info.get("username") or cs.get("username") or ""
+        ctype = chat_info.get("type") or ("channel" if is_channel else "group")
+        desc = chat_info.get("description") or ""
         photo_list = cs.get("photo") or []
-        photo_id = photo_list[-1].get("file_id") if photo_list else existing.get("photo_id")
+        photo_id = photo_list[-1].get("file_id") if photo_list else None
 
         profile_data = {
             "id": shared_chat_id,
@@ -641,46 +781,13 @@ async def handle_shared_chat(chat_id: int, msg_id: int, msg: dict):
             "bio": desc,
             "photo_id": photo_id,
         }
-        await database.save_user(profile_data)
-        card, buttons = format_profile_card("Shared Chat Info", profile_data)
-
-        if photo_id:
-            await send_chat_action(chat_id, "upload_photo")
-            p_res = await tg_api(
-                "sendPhoto",
-                {
-                    "chat_id": chat_id,
-                    "photo": photo_id,
-                    "caption": card,
-                    "parse_mode": "HTML",
-                    "reply_parameters": reply_params(msg_id),
-                    "reply_markup": {"inline_keyboard": buttons},
-                },
-            )
-            if p_res and p_res.get("ok"):
-                if status_msg_id:
-                    await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
-                return
-
-        if status_msg_id:
-            await tg_api(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": status_msg_id,
-                    "text": card,
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": buttons},
-                },
-            )
-        else:
-            await send_message(
-                chat_id,
-                card,
-                parse_mode="HTML",
-                reply_markup={"inline_keyboard": buttons},
-                reply_to_message_id=msg_id,
-            )
+        card_title = "Shared Channel Info" if str(ctype).lower() == "channel" else "Shared Group Info"
+        card, buttons = format_profile_card(card_title, profile_data)
+        await _deliver_profile_card(chat_id, msg_id, status_msg_id, card, buttons, photo_id=photo_id)
+    except Exception as exc:
+        logger.warning("handle_shared_chat fallback for %s: %s", shared_chat_id, config.redact_secret(repr(exc)))
+        card, buttons = format_profile_card(card_title, profile_data)
+        await _deliver_profile_card(chat_id, msg_id, status_msg_id, card, buttons, photo_id=None)
 
 
 async def handle_media_and_entities_inspection(
@@ -891,12 +998,11 @@ async def handle_media_and_entities_inspection(
     lookups = [e for e in entities if e.get("type") in ("mention", "url")]
     if lookups:
         await send_chat_action(chat_id, "typing")
-        found_profiles = []
-        failed_targets = []
+        targets_list = []
         processed_targets = set()
 
         for ent in lookups:
-            if len(processed_targets) >= 5:
+            if len(targets_list) >= 5:
                 break
             offset = ent["offset"]
             length = ent["length"]
@@ -912,24 +1018,26 @@ async def handle_media_and_entities_inspection(
 
             if target.startswith("@") and target not in processed_targets:
                 processed_targets.add(target)
-                res = await tg_api("getChat", {"chat_id": target})
-                cached = await database.lookup_user_by_username(target)
-                merged = dict(cached or {})
-                if res and res.get("ok"):
-                    chat_res = res["result"]
-                    merged.update({k: v for k, v in chat_res.items() if v is not None})
-                    await database.save_user(merged)
+                targets_list.append(target)
 
-                if merged and (merged.get("id") or merged.get("user_id")):
-                    found_profiles.append((target, merged))
-                else:
-                    failed_targets.append(target)
+        inspect_results = (
+            await asyncio.gather(*(providers.inspect(t) for t in targets_list), return_exceptions=True)
+            if targets_list
+            else []
+        )
+        found_profiles = []
+        failed_targets = []
+        for target, inspected in zip(targets_list, inspect_results):
+            if isinstance(inspected, providers.InspectResult) and inspected.found:
+                found_profiles.append((target, inspected.profile))
+            else:
+                failed_targets.append(target)
 
         if len(found_profiles) == 1 and not final_message and not failed_targets:
             _, prof = found_profiles[0]
             card, prof_buttons = format_profile_card("Profile Lookup", prof)
             photo_id = prof.get("photo_id")
-            if photo_id:
+            if photo_id and len(card) <= 1024:
                 await send_chat_action(chat_id, "upload_photo")
                 p_res = await tg_api(
                     "sendPhoto",
@@ -958,7 +1066,7 @@ async def handle_media_and_entities_inspection(
             for target, prof in found_profiles:
                 uid = prof.get("id") or prof.get("user_id")
                 full_n = f"{prof.get('first_name', '')} {prof.get('last_name', '')}".strip() or prof.get("title") or target
-                ctype = (prof.get("type") or "private").title()
+                ctype = str(prof.get("type") or "private").title()
                 lang = prof.get("language_code") or "N/A"
                 prem_val = prof.get("is_premium")
                 prem_str = "✅" if prem_val is True else ("❌" if prem_val is False else "🔒 Private")
@@ -970,12 +1078,13 @@ async def handle_media_and_entities_inspection(
                     f"{extra_line}"
                 )
                 if prof.get("username"):
+                    uname_clean = str(prof["username"]).lstrip("@")
                     if ctype.lower() == "private":
                         is_bot = target.endswith("bot")
                         btn_label = f"🤖 Start {prof.get('first_name', 'Bot')[:18]}" if is_bot else f"💬 Message {prof.get('first_name', 'User')[:16]}"
                     else:
                         btn_label = "📢 Join Channel" if ctype.lower() == "channel" else "👥 Join Group"
-                    inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{prof['username']}", "style": "primary"}])
+                    inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{uname_clean}", "style": "primary"}])
 
             final_message += f"<blockquote>🔍 <b>Auto Lookup</b></blockquote>\n<blockquote expandable>" + "\n\n".join(lookup_blocks) + "</blockquote>\n"
 
