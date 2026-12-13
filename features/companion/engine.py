@@ -3,22 +3,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
-from core import config
+from core import config, database
 from core import repository as repo
 from features.companion import content, history, memory, schedule_logic as sl, settings as cs
 from features.companion.morning import MorningGreetingService
 from features.companion.personas import build_system_prompt
 from features.companion.sleep_guard import is_emergency, record_nudge, should_nudge
+from security.sanitizer import sanitize_ai_output
 
 logger = logging.getLogger("synva")
 
 SendFn = Callable[..., Awaitable[dict | None]]
 AiFn = Callable[[list[dict], str], Awaitable[str]]
+_ANY_TAG_RE = re.compile(r"\[\[[A-Z0-9_]+(?::[^\]]*)?\]\]")
 
 
 @dataclass
@@ -29,6 +32,30 @@ class ChatContext:
     sleep_nudge: bool
     emergency: bool
     lang_hint: str
+
+
+def _elapsed_label(now_ts: float, last_user_ts: float) -> str:
+    if not last_user_ts or last_user_ts <= 0 or now_ts <= last_user_ts:
+        return "recently"
+    mins = int((now_ts - last_user_ts) // 60)
+    if mins < 60:
+        return f"{mins} minutes ago"
+    hours, rem = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h {rem}m ago" if rem else f"{hours} hours ago"
+    days, rhours = divmod(hours, 24)
+    return f"{days}d {rhours}h ago" if rhours else f"{days} days ago"
+
+
+async def _resolve_nickname(uid: int, facts: dict[str, dict]) -> str:
+    nick = str((facts.get("nickname") or {}).get("value") or "").strip()
+    if nick:
+        return nick
+    if database.is_db_enabled():
+        prefs = await database.fb_request("GET", f"ai_prefs/{database.fb_key(uid)}")
+        if isinstance(prefs, dict):
+            return str(prefs.get("nickname") or "").strip()
+    return ""
 
 
 class CompanionEngine:
@@ -91,6 +118,8 @@ class CompanionEngine:
         return sent
 
     async def process_user(self, uid: int, mode: str, now_ts: float) -> bool:
+        if int(uid) <= 0:
+            return False
         s, tz_name = await asyncio.gather(cs.load(uid, mode), cs.load_timezone(uid))
         if not s.proactive_enabled or s.blocked:
             return False
@@ -111,6 +140,10 @@ class CompanionEngine:
             return False
 
         text = await self.compose(uid, mode, decision.kind, s, tz, claimed, now_ts)
+        if not text:
+            await self.mutate_state(uid, mode, lambda st: sl.revert_claim(state, st, decision))
+            return False
+
         res = await self._send(uid, text, silent=decision.silent)
         if res is None:
             logger.warning("send outcome unknown for %s/%s; claim kept to avoid duplicates", uid, decision.kind)
@@ -136,14 +169,18 @@ class CompanionEngine:
         await self.mutate_state(uid, mode, lambda st: sl.revert_claim(before, st, decision))
 
     async def compose(
-        self, uid, mode, kind, s: cs.CompanionSettings, tz: ZoneInfo, state: dict, now_ts: float
+        self, uid: int, mode: str, kind: str, s: cs.CompanionSettings, tz: ZoneInfo, state: dict, now_ts: float
     ) -> str:
+        if self._ai is None:
+            return ""
         doc, facts = await asyncio.gather(history.load(uid, mode), memory.load_facts(uid, mode))
         recent = history.recent_assistant_texts(doc)
         lang = content.pick_language(s.language, state.get("lang_hint", ""))
-        nick = (facts.get("nickname") or {}).get("value", "")
+        nick = await _resolve_nickname(uid, facts)
         local = sl.local_dt(now_ts, tz)
+        recent_chat = history.context_window(doc)[-10:]
         last_user = next((m["content"] for m in reversed(doc["messages"]) if m["role"] == "user"), "")
+
         if kind == sl.MORNING:
             return await self._morning.build(
                 mode,
@@ -154,42 +191,51 @@ class CompanionEngine:
                 last_topic=last_user,
                 recent_texts=recent,
                 tone=s.tone,
+                companion_name=s.companion_name,
+                summary=doc.get("summary", ""),
+                recent_chat=recent_chat,
             )
-        text = ""
-        if self._ai is not None:
+
+        elapsed = _elapsed_label(now_ts, float(state.get("last_user_ts") or 0))
+        time_str = local.strftime("%I:%M %p").lstrip("0")
+        system = build_system_prompt(
+            mode,
+            tone=s.tone,
+            companion_name=s.companion_name,
+            nickname=nick,
+            facts=facts,
+            summary=doc.get("summary", ""),
+            lang_setting=s.language,
+            lang_hint=lang,
+            local_time=local,
+            avoid_openers=[r.split(".")[0] for r in recent],
+        )
+        base_goal = (
+            f"User local time is {time_str}. Last user message was {elapsed}. "
+            "Write ONE short late-night message (1-2 natural lines) gently suggesting the user rest with warmth "
+            "based on our recent conversation; never claim you can make them sleep and never pressure them."
+            if kind == sl.SLEEP
+            else f"User local time is {time_str}. Last user message was {elapsed}. "
+            "Write ONE short, natural, affectionate check-in (1-2 lines) continuing naturally from the previous "
+            "conversation or remembered topics like a real loving partner texting. Avoid robotic or repetitive questions."
+        )
+
+        for attempt in range(2):
+            extra = (
+                " Your previous draft sounded too similar to recent messages; write a fresh, distinct message."
+                if attempt > 0
+                else ""
+            )
+            prompt = f"[internal instruction, not from the user] {base_goal}{extra}"
             try:
-                system = build_system_prompt(
-                    mode,
-                    tone=s.tone,
-                    companion_name=s.companion_name,
-                    nickname=nick,
-                    facts=facts,
-                    summary=doc.get("summary", ""),
-                    lang_setting=s.language,
-                    lang_hint=state.get("lang_hint", ""),
-                    local_time=local,
-                    avoid_openers=[r.split(".")[0] for r in recent],
-                )
-                goal = (
-                    "Write ONE short late-night message (1-2 natural lines) gently suggesting the user rest with warmth; "
-                    "never claim you can make them sleep and never pressure them."
-                    if kind == sl.SLEEP
-                    else "Write ONE short, natural, affectionate check-in (1-2 lines) like a real loving partner texting. "
-                    "Refer naturally to something from recent conversation if relevant; avoid robotic questions."
-                )
-                recent_user = history.context_window(doc)[-6:]
-                raw = await self._ai(
-                    recent_user + [{"role": "user", "content": f"[internal instruction, not from the user] {goal}"}],
-                    system,
-                )
+                raw = await self._ai(recent_chat + [{"role": "user", "content": prompt}], system)
                 text, _ = memory.extract_ops(raw or "")
-                text = text.strip()[:600]
+                text = sanitize_ai_output(_ANY_TAG_RE.sub("", text)).strip()[:600]
+                if text and not content.is_repetition(text, recent):
+                    return text
             except Exception as exc:
-                logger.info("AI generation failed, using fallback: %s", config.redact_secret(repr(exc)))
-                text = ""
-        if not text or content.is_repetition(text, recent):
-            text = content.pick_fallback(kind, mode, lang, nick, recent, self._rng)
-        return text
+                logger.info("AI generation failed (attempt %d): %s", attempt + 1, config.redact_secret(repr(exc)))
+        return ""
 
     async def mutate_state(self, uid: int, mode: str, fn: Callable[[dict], dict]) -> dict:
         for _ in range(6):
@@ -204,8 +250,13 @@ class CompanionEngine:
         s, tz_name = await asyncio.gather(cs.load(uid, mode), cs.load_timezone(uid))
         tz = cs.get_zone(tz_name)
         now_ts = self._clock()
-        hint = content.detect_language(text)
-        hint = hint if hint in ("en", "bn", "banglish") else ""
+        raw_hint = content.detect_language(text)
+        if raw_hint == "banglish":
+            hint = "bn"
+        elif raw_hint in ("en", "bn"):
+            hint = raw_hint
+        else:
+            hint = ""
         result: dict = {}
 
         def _update(st: dict) -> dict:
