@@ -65,6 +65,11 @@ _TONE_ALIASES = {
     "calm": "normal",
 }
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_BAD_NAME_RE = re.compile(
+    r"(ignore|disregard|forget|system\s*prompt|you\s*(must|should|will)|act\s*as|pretend|"
+    r"jailbreak|developer\s*mode|https?://|www\.|password|otp|api[_ ]?key|secret|token)",
+    re.IGNORECASE,
+)
 
 TZ_SHORTLIST = (
     "Asia/Dhaka",
@@ -182,7 +187,12 @@ def normalize(raw: dict | None) -> CompanionSettings:
     raw_tone = str(raw.get("tone") or "caring").strip().lower()
     mapped_tone = _TONE_ALIASES.get(raw_tone, raw_tone)
     d.tone = mapped_tone if mapped_tone in TONES else "caring"
-    d.companion_name = re.sub(r"[<>&\[\]{}\n\r\t\x00-\x1f]", "", str(raw.get("companion_name") or "")).strip()[:24]
+    raw_cname = re.sub(
+        r"[<>&\[\]{}\n\r\t\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]",
+        "",
+        str(raw.get("companion_name") or ""),
+    ).strip()[:24]
+    d.companion_name = "" if (raw_cname and _BAD_NAME_RE.search(raw_cname)) else raw_cname
     d.blocked = bool(raw.get("blocked", False))
     d.updated_at = _int("updated_at", int(time.time()), 0, 4_000_000_000)
     return d
