@@ -19,15 +19,19 @@ async def clear_all_modes(chat_id: int, user_id: int):
     from features.ai import gif as ai_gif
     from features.ai import translator as ai_tr
     from features.ai import voice as ai_voice
+    from features.companion import ui as cp_ui
     from features.media import audio_studio, image_studio, pdf_maker
     from features.vault import manager as vault_mgr
 
     ai_sess = ai_chat.ai_sessions.pop((int(chat_id), int(user_id)), None)
     if ai_sess:
-        await ai_chat._record_followup_activity(chat_id, user_id, ai_sess, exited=True)
-        btn_msg_id = ai_sess.get("header_msg_id") or ai_sess.get("last_btn_msg_id")
-        if btn_msg_id:
-            await _hide_buttons(chat_id, btn_msg_id)
+        seen_ids = set()
+        for k in ("menu_msg_id", "last_btn_msg_id", "header_msg_id"):
+            mid = ai_sess.get(k)
+            if mid and mid not in seen_ids:
+                seen_ids.add(mid)
+                cp_ui.unmark_menu_msg(chat_id, user_id, mid)
+                await _hide_buttons(chat_id, mid)
 
     tts_sess = ai_voice.tts_sessions.pop(user_id, None)
     if tts_sess and tts_sess.get("prompt_msg_id"):
