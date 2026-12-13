@@ -1,18 +1,3 @@
-"""Persistent proactive-message engine (sleep reminder, morning greeting, daytime check-ins).
-
-Design
-------
-* **Stateless between ticks**: all scheduling state lives in the database
-  (``companion_schedule/{uid}/{mode}``), so a restart simply resumes. Missed morning /
-  sleep slots are recovered inside their bounded grace windows; older ones are skipped.
-* **Claim-then-send**: a decision is first *claimed* with an atomic compare-and-set write.
-  Only the process that wins the CAS sends, so duplicates are prevented even across two
-  overlapping deployments. If Telegram definitively rejects the send the claim is rolled
-  back (retry later); if the outcome is unknown (network error) the claim is kept - we
-  prefer a missed message to a duplicate one.
-* Only users who explicitly enabled proactive messages AND hold an active companion lock
-  are ever contacted. A user who blocks the bot is auto-disabled.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -62,7 +47,6 @@ class CompanionEngine:
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
 
-    # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         if self._task and not self._task.done():
             return
@@ -81,7 +65,7 @@ class CompanionEngine:
             self._task = None
 
     async def _loop(self) -> None:
-        await asyncio.sleep(3)  # let the web server settle after boot
+        await asyncio.sleep(3)
         while not self._stop.is_set():
             try:
                 await self.tick()
@@ -94,9 +78,7 @@ class CompanionEngine:
             except asyncio.TimeoutError:
                 pass
 
-    # ------------------------------------------------------------------ one tick
     async def tick(self, now_ts: float | None = None) -> int:
-        """Process every user with an active companion lock. Returns messages sent."""
         now_ts = self._clock() if now_ts is None else now_ts
         locks = await repo.list_locks()
         sent = 0
@@ -109,13 +91,12 @@ class CompanionEngine:
         return sent
 
     async def process_user(self, uid: int, mode: str, now_ts: float) -> bool:
-        s = await cs.load(uid, mode)
+        s, tz_name = await asyncio.gather(cs.load(uid, mode), cs.load_timezone(uid))
         if not s.proactive_enabled or s.blocked:
             return False
-        tz = cs.get_zone(await cs.load_timezone(uid))
+        tz = cs.get_zone(tz_name)
         state, etag = await repo.load_schedule(uid, mode)
         if not state.get("next_due_ts"):
-            # First time (or after enabling): schedule the first check-in; send nothing yet.
             state["next_due_ts"] = sl.compute_next_due(now_ts, s, self._rng)
             if not await repo.cas_schedule(uid, mode, state, etag):
                 return False
@@ -125,7 +106,7 @@ class CompanionEngine:
             return False
         claimed = sl.apply_claim(state, decision, now_ts, tz, s, self._rng)
         if not await repo.cas_schedule(uid, mode, claimed, etag):
-            return False  # another worker claimed it first
+            return False
         if decision.kind == sl.MORNING_SKIP:
             return False
 
@@ -136,47 +117,71 @@ class CompanionEngine:
             return False
         if res.get("ok"):
             await history.append(uid, mode, "assistant", text, kind=decision.kind)
-            await self.mutate_state(uid, mode, lambda st: {**st, "recent_hashes": ((st.get("recent_hashes") or []) + [content.text_hash(text)])[-12:]})
+            await self.mutate_state(
+                uid,
+                mode,
+                lambda st: {**st, "recent_hashes": ((st.get("recent_hashes") or []) + [content.text_hash(text)])[-12:]},
+            )
             return True
         await self._handle_send_failure(uid, mode, s, state, decision, res)
         return False
 
     async def _handle_send_failure(self, uid, mode, s, before, decision, res) -> None:
         code = int(res.get("error_code") or 0)
-        if code == 403:  # user blocked the bot / deactivated account
+        if code == 403:
             logger.info("user %s unreachable (%s); disabling proactive messages", uid, code)
             s.blocked, s.proactive_enabled = True, False
             await cs.save(uid, mode, s)
             return
         await self.mutate_state(uid, mode, lambda st: sl.revert_claim(before, st, decision))
 
-    # ------------------------------------------------------------------ composing
-    async def compose(self, uid, mode, kind, s: cs.CompanionSettings, tz: ZoneInfo, state: dict, now_ts: float) -> str:
-        doc = await history.load(uid, mode)
-        facts = await memory.load_facts(uid, mode)
+    async def compose(
+        self, uid, mode, kind, s: cs.CompanionSettings, tz: ZoneInfo, state: dict, now_ts: float
+    ) -> str:
+        doc, facts = await asyncio.gather(history.load(uid, mode), memory.load_facts(uid, mode))
         recent = history.recent_assistant_texts(doc)
         lang = content.pick_language(s.language, state.get("lang_hint", ""))
         nick = (facts.get("nickname") or {}).get("value", "")
         local = sl.local_dt(now_ts, tz)
         last_user = next((m["content"] for m in reversed(doc["messages"]) if m["role"] == "user"), "")
         if kind == sl.MORNING:
-            return await self._morning.build(mode, local_time=local, lang=lang, nickname=nick, facts=facts, last_topic=last_user, recent_texts=recent)
+            return await self._morning.build(
+                mode,
+                local_time=local,
+                lang=lang,
+                nickname=nick,
+                facts=facts,
+                last_topic=last_user,
+                recent_texts=recent,
+                tone=s.tone,
+            )
         text = ""
         if self._ai is not None:
             try:
                 system = build_system_prompt(
-                    mode, tone=s.tone, companion_name=s.companion_name, nickname=nick, facts=facts,
-                    summary=doc.get("summary", ""), lang_setting=s.language, lang_hint=state.get("lang_hint", ""),
-                    local_time=local, avoid_openers=[r.split(".")[0] for r in recent],
+                    mode,
+                    tone=s.tone,
+                    companion_name=s.companion_name,
+                    nickname=nick,
+                    facts=facts,
+                    summary=doc.get("summary", ""),
+                    lang_setting=s.language,
+                    lang_hint=state.get("lang_hint", ""),
+                    local_time=local,
+                    avoid_openers=[r.split(".")[0] for r in recent],
                 )
                 goal = (
-                    "Write ONE short midnight message (1-2 sentences) gently suggesting the user rest; do not claim you can "
-                    "make them sleep and do not pressure them." if kind == sl.SLEEP else
-                    "Write ONE short, natural check-in (1-2 sentences). Refer to something from the recent conversation if "
-                    "there is one; do not ask more than one question."
+                    "Write ONE short late-night message (1-2 natural lines) gently suggesting the user rest with warmth; "
+                    "never claim you can make them sleep and never pressure them."
+                    if kind == sl.SLEEP
+                    else "Write ONE short, natural, affectionate check-in (1-2 lines) like a real loving partner texting. "
+                    "Refer naturally to something from recent conversation if relevant; avoid robotic questions."
                 )
                 recent_user = history.context_window(doc)[-6:]
-                raw = await self._ai(recent_user + [{"role": "user", "content": f"[internal instruction, not from the user] {goal}"}], system)
+                raw = await self._ai(
+                    recent_user + [{"role": "user", "content": f"[internal instruction, not from the user] {goal}"}],
+                    system,
+                )
                 text, _ = memory.extract_ops(raw or "")
                 text = text.strip()[:600]
             except Exception as exc:
@@ -186,9 +191,7 @@ class CompanionEngine:
             text = content.pick_fallback(kind, mode, lang, nick, recent, self._rng)
         return text
 
-    # ------------------------------------------------------------------ state mutation
     async def mutate_state(self, uid: int, mode: str, fn: Callable[[dict], dict]) -> dict:
-        """Read-modify-write the schedule with CAS retries (safe against concurrent writers)."""
         for _ in range(6):
             state, etag = await repo.load_schedule(uid, mode)
             new = fn(dict(state))
@@ -198,9 +201,8 @@ class CompanionEngine:
         return {}
 
     async def on_user_message(self, uid: int, mode: str, text: str) -> ChatContext:
-        """Hook for the chat handler: records activity and decides on a sleep nudge."""
-        s = await cs.load(uid, mode)
-        tz = cs.get_zone(await cs.load_timezone(uid))
+        s, tz_name = await asyncio.gather(cs.load(uid, mode), cs.load_timezone(uid))
+        tz = cs.get_zone(tz_name)
         now_ts = self._clock()
         hint = content.detect_language(text)
         hint = hint if hint in ("en", "bn", "banglish") else ""
@@ -215,13 +217,15 @@ class CompanionEngine:
         await self.mutate_state(uid, mode, _update)
         state, _ = await repo.load_schedule(uid, mode)
         return ChatContext(
-            settings=s, tz=tz, local_time=sl.local_dt(now_ts, tz),
-            sleep_nudge=bool(result.get("nudge")), emergency=is_emergency(text),
+            settings=s,
+            tz=tz,
+            local_time=sl.local_dt(now_ts, tz),
+            sleep_nudge=bool(result.get("nudge")),
+            emergency=is_emergency(text),
             lang_hint=hint or state.get("lang_hint", ""),
         )
 
 
-# Module-level singleton wired at startup (see web.server) -----------------------------
 _engine: CompanionEngine | None = None
 
 
