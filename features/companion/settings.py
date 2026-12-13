@@ -1,4 +1,3 @@
-"""Validated companion settings (per user, per mode) and shared timezone profile."""
 from __future__ import annotations
 
 import re
@@ -10,11 +9,14 @@ from core import config
 from core import repository as repo
 
 LANGUAGES = ("auto", "en", "bn", "banglish")
-TONES = ("sweet", "playful", "calm")
+TONES = ("normal", "caring", "deep", "romantic", "naughty")
+_TONE_ALIASES = {
+    "sweet": "caring",
+    "playful": "naughty",
+    "calm": "normal",
+}
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
-# A small, readable timezone shortlist for the settings menu (any IANA name is accepted
-# when typed via /companion tz <Area/City>).
 TZ_SHORTLIST = (
     "Asia/Dhaka",
     "Asia/Kolkata",
@@ -32,7 +34,6 @@ TZ_SHORTLIST = (
 
 
 def parse_hhmm(value: str) -> int | None:
-    """``"07:30"`` -> minutes after midnight; None if invalid."""
     m = _HHMM.match(str(value or "").strip())
     if not m:
         return None
@@ -45,7 +46,6 @@ def fmt_hhmm(minutes: int) -> str:
 
 
 def valid_timezone(name: str) -> str | None:
-    """Return the canonical IANA name if *name* is usable, else None."""
     candidate = str(name or "").strip()
     if not candidate or len(candidate) > 64 or not re.fullmatch(r"[A-Za-z0-9_+\-/]+", candidate):
         return None
@@ -71,15 +71,15 @@ class CompanionSettings:
     morning_enabled: bool = True
     morning_time: str = config.QUIET_END_DEFAULT
     language: str = "auto"
-    tone: str = "sweet"
+    tone: str = "caring"
     companion_name: str = ""
     blocked: bool = False
     updated_at: int = field(default_factory=lambda: int(time.time()))
 
-    # -- derived helpers -------------------------------------------------------------
     @property
     def quiet_start_min(self) -> int:
-        return parse_hhmm(self.quiet_start) if parse_hhmm(self.quiet_start) is not None else 0
+        v = parse_hhmm(self.quiet_start)
+        return v if v is not None else 0
 
     @property
     def quiet_end_min(self) -> int:
@@ -92,15 +92,13 @@ class CompanionSettings:
 
     @property
     def morning_min(self) -> int:
-        """Preferred wake-up message time, never earlier than the end of quiet hours."""
         wanted = parse_hhmm(self.morning_time)
         wanted = wanted if wanted is not None else self.quiet_end_min
         if not self.quiet_enabled:
             return wanted
-        # "earlier than quiet end" (measured from quiet end around the clock) is invalid
         offset_wanted = (wanted - self.quiet_end_min) % 1440
         offset_start = (self.quiet_start_min - self.quiet_end_min) % 1440
-        if offset_wanted >= offset_start:  # would land inside quiet hours
+        if offset_wanted >= offset_start:
             return self.quiet_end_min
         return wanted
 
@@ -109,7 +107,6 @@ class CompanionSettings:
 
 
 def normalize(raw: dict | None) -> CompanionSettings:
-    """Build safe settings from an arbitrary stored dict (unknown/invalid values -> defaults)."""
     raw = raw if isinstance(raw, dict) else {}
     d = CompanionSettings()
 
@@ -124,14 +121,18 @@ def normalize(raw: dict | None) -> CompanionSettings:
     d.daily_cap = _int("daily_cap", d.daily_cap, 1, 12)
     for key in ("quiet_start", "quiet_end"):
         v = str(raw.get(key) or getattr(d, key)).strip()
-        setattr(d, key, v if parse_hhmm(v) is not None else getattr(d, key))
+        parsed = parse_hhmm(v)
+        setattr(d, key, fmt_hhmm(parsed) if parsed is not None else getattr(d, key))
     mt = str(raw.get("morning_time") or "").strip()
-    d.morning_time = mt if parse_hhmm(mt) is not None else d.quiet_end
+    parsed_mt = parse_hhmm(mt)
+    d.morning_time = fmt_hhmm(parsed_mt) if parsed_mt is not None else d.quiet_end
     d.sleep_reminder_enabled = bool(raw.get("sleep_reminder_enabled", True))
     d.morning_enabled = bool(raw.get("morning_enabled", True))
     d.language = raw.get("language") if raw.get("language") in LANGUAGES else "auto"
-    d.tone = raw.get("tone") if raw.get("tone") in TONES else "sweet"
-    d.companion_name = re.sub(r"[<>&\[\]{}\n\r\t]", "", str(raw.get("companion_name") or "")).strip()[:24]
+    raw_tone = str(raw.get("tone") or "caring").strip().lower()
+    mapped_tone = _TONE_ALIASES.get(raw_tone, raw_tone)
+    d.tone = mapped_tone if mapped_tone in TONES else "caring"
+    d.companion_name = re.sub(r"[<>&\[\]{}\n\r\t\x00-\x1f]", "", str(raw.get("companion_name") or "")).strip()[:24]
     d.blocked = bool(raw.get("blocked", False))
     d.updated_at = _int("updated_at", int(time.time()), 0, 4_000_000_000)
     return d
@@ -142,7 +143,7 @@ async def load(user_id: int, mode: str) -> CompanionSettings:
 
 
 async def save(user_id: int, mode: str, settings: CompanionSettings) -> CompanionSettings:
-    settings = normalize(settings.to_dict())  # re-validate before persisting
+    settings = normalize(settings.to_dict())
     settings.updated_at = int(time.time())
     await repo.save_settings_raw(user_id, mode, settings.to_dict())
     return settings
