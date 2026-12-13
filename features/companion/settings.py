@@ -8,7 +8,56 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from core import config
 from core import repository as repo
 
-LANGUAGES = ("auto", "en", "bn", "banglish")
+LANGUAGE_LABELS: dict[str, str] = {
+    "auto": "🌐 Auto",
+    "en": "🇬🇧 English",
+    "bn": "🇧🇩 বাংলা",
+    "hi": "🇮🇳 हिन्दी",
+    "ur": "🇵🇰 اردو",
+    "ar": "🇸🇦 العربية",
+    "es": "🇪🇸 Español",
+    "fr": "🇫🇷 Français",
+    "de": "🇩🇪 Deutsch",
+    "pt": "🇧🇷 Português",
+    "ru": "🇷🇺 Русский",
+    "tr": "🇹🇷 Türkçe",
+    "id": "🇮🇩 Indonesia",
+    "ms": "🇲🇾 Melayu",
+    "ja": "🇯🇵 日本語",
+    "ko": "🇰🇷 한국어",
+    "zh": "🇨🇳 中文",
+    "it": "🇮🇹 Italiano",
+    "nl": "🇳🇱 Nederlands",
+    "th": "🇹🇭 ไทย",
+    "vi": "🇻🇳 Tiếng Việt",
+}
+
+LANGUAGE_NAMES: dict[str, str] = {
+    "en": "English",
+    "bn": "Bengali (বাংলা script)",
+    "hi": "Hindi",
+    "ur": "Urdu",
+    "ar": "Arabic",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "tr": "Turkish",
+    "id": "Indonesian",
+    "ms": "Malay",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "it": "Italian",
+    "nl": "Dutch",
+    "th": "Thai",
+    "vi": "Vietnamese",
+}
+
+LANGUAGES: tuple[str, ...] = tuple(LANGUAGE_LABELS.keys())
+SUPPORTED_LANG_CODES: tuple[str, ...] = tuple(LANGUAGE_NAMES.keys())
+
 TONES = ("normal", "caring", "deep", "romantic", "naughty")
 _TONE_ALIASES = {
     "sweet": "caring",
@@ -128,7 +177,8 @@ def normalize(raw: dict | None) -> CompanionSettings:
     d.morning_time = fmt_hhmm(parsed_mt) if parsed_mt is not None else d.quiet_end
     d.sleep_reminder_enabled = bool(raw.get("sleep_reminder_enabled", True))
     d.morning_enabled = bool(raw.get("morning_enabled", True))
-    d.language = raw.get("language") if raw.get("language") in LANGUAGES else "auto"
+    raw_lang = str(raw.get("language") or "auto").strip().lower()
+    d.language = raw_lang if raw_lang in LANGUAGES else "auto"
     raw_tone = str(raw.get("tone") or "caring").strip().lower()
     mapped_tone = _TONE_ALIASES.get(raw_tone, raw_tone)
     d.tone = mapped_tone if mapped_tone in TONES else "caring"
