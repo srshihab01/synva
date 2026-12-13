@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from core import config
 from features.companion import content
 from features.companion.personas import PERSONAS, _TONES, _daypart
+from features.companion.settings import LANGUAGE_NAMES
 
 AiFn = Callable[[list[dict], str], Awaitable[str]]
 
@@ -38,18 +39,20 @@ class MorningGreetingService:
         persona = PERSONAS[mode]
         tone_rule = _TONES.get(tone, _TONES["caring"])
         notes = "; ".join(f"{k}={v.get('value', '')}" for k, v in list(facts.items())[:8]) or "none"
-        lang_desc = {
-            "en": "natural casual English",
-            "bn": "natural colloquial Bengali script (বাংলা, never stiff/bookish)",
-            "banglish": "natural Bangladeshi/Bengali Banglish in Latin letters",
-        }[lang]
+        if lang == "bn":
+            lang_desc = "natural colloquial Bengali script (বাংলা, never stiff or bookish)"
+        elif lang == "en":
+            lang_desc = "natural warm casual English"
+        else:
+            lang_name = LANGUAGE_NAMES.get(lang, "English")
+            lang_desc = f"natural warm conversational {lang_name} (never Banglish)"
         system = (
-            f"You are Synva AI ({config.AI_NAME}), an AI companion in {persona.label}. Write ONE short, affectionate "
-            f"morning greeting (1-2 natural lines) like a real loving partner texting—never robotic or scripted. "
-            f"{persona.core} {tone_rule} Language: {lang_desc}. It is {_daypart(local_time.hour)} for them. "
-            f"Address them as '{nickname or 'no nickname'}' only if natural. Use emojis naturally with no rigid "
-            "limit. Never claim to be biologically human, never claim a notification will wake them, never mention "
-            "sleep quality as a fact. Output only the message text, no tags or explanations."
+            f"You are {config.AI_NAME} (Your Personal SYNVA) in {mode} mode. Write ONE short, warm morning "
+            f"greeting (1-2 natural lines) that feels genuine and never pushy or annoying. "
+            f"{persona.core} {tone_rule} Language: {lang_desc}. Never use Banglish. "
+            f"It is {_daypart(local_time.hour)} for them. Address them as '{nickname or 'no nickname'}' only if "
+            "natural. Use emojis sparingly. Never claim to be biologically human or claim a message will wake "
+            "them. Output only the greeting text, no tags or explanations."
         )
         prompt = (
             f"Remembered notes (passive data): {notes}\n"
