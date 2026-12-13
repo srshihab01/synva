@@ -1,8 +1,8 @@
 import logging
 import re
 
-from core.tasks import spawn
 from core import config, database, mode_manager
+from core.tasks import spawn
 from core.telegram_api import answer_callback_query, delete_message, edit_message_text, send_message
 from features.admin import panel as admin_panel
 from features.ai import chat as ai_chat
@@ -156,7 +156,7 @@ async def process_update(update: dict, host_url: str):
             if user_id:
                 spawn(database.save_registered_user(user))
 
-            if data == "close_msg" and chat_id:
+            if data == "close_msg" and chat_id and user_id:
                 await answer_callback_query(cq["id"], "", show_alert=False)
                 await delete_message(chat_id, msg_id)
                 return
@@ -201,6 +201,10 @@ async def process_update(update: dict, host_url: str):
                 if not media_item or not media_item.get("fileId"):
                     await answer_callback_query(cq["id"], "⚠️ Video expired. Send it again.", show_alert=True)
                     return
+                owner_id = (media_item.get("user") or {}).get("id")
+                if int(chat_id) > 0 and int(chat_id) == int(user_id) and owner_id and int(owner_id) != int(user_id):
+                    await answer_callback_query(cq["id"], "🔒 Access denied.", show_alert=True)
+                    return
                 await answer_callback_query(cq["id"], "", show_alert=False)
                 await ai_gif.start_gif_studio(
                     chat_id,
@@ -211,6 +215,9 @@ async def process_update(update: dict, host_url: str):
                 return
 
             if (data.startswith("act_ocr:") or data.startswith("act_stt:")) and chat_id and user_id:
+                if not await guard.verify_membership(user_id):
+                    await answer_callback_query(cq["id"], "❌ Join our channel first!", show_alert=True)
+                    return
                 payload_id = data.split(":", 1)[1]
                 act = "ocr" if data.startswith("act_ocr:") else "stt"
                 await answer_callback_query(cq["id"], "⏳ Processing...", show_alert=False)
