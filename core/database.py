@@ -19,6 +19,24 @@ _sa_token_cache = {
     "expires_at": 0.0,
 }
 
+_DROPPED_PROFILE_KEYS = ("est_reg", "est_registration", "estimated_registration")
+_SYNC_FIELDS = (
+    "first_name",
+    "last_name",
+    "username",
+    "language_code",
+    "is_premium",
+    "is_verified",
+    "is_scam",
+    "is_fake",
+    "is_restricted",
+    "is_deleted",
+    "bio",
+    "photo_id",
+    "registration_month",
+    "dc_id",
+)
+
 
 def fb_key(raw: str) -> str:
     return re.sub(r"[.$#\[\]/]", "_", str(raw))
@@ -74,11 +92,6 @@ _RETRYABLE = (429, 500, 502, 503, 504)
 
 
 async def _fb_call(method: str, path: str, data=None, headers: dict | None = None):
-    """Low-level call with bounded retries. Returns (status, body, response_headers).
-
-    Raises StorageError when DB is disabled, the session is closed, or every attempt failed
-    with a network error / retryable status.
-    """
     session = get_session()
     if not is_db_enabled():
         raise StorageError("database not configured")
@@ -106,7 +119,7 @@ async def _fb_call(method: str, path: str, data=None, headers: dict | None = Non
                     except Exception:
                         body = None
                 return status, body, dict(resp.headers)
-        except Exception as exc:  # network / timeout
+        except Exception as exc:
             last_exc = exc
             if attempt + 1 < attempts:
                 await asyncio.sleep(0.4 * (2**attempt))
@@ -114,12 +127,6 @@ async def _fb_call(method: str, path: str, data=None, headers: dict | None = Non
 
 
 async def fb_request(method: str, path: str, data=None):
-    """Best-effort call (legacy contract): returns the JSON body or None on ANY failure.
-
-    NOTE: because ``None`` is also a legitimate "missing" answer, callers that later
-    *overwrite* the node must use :func:`fb_get_strict` instead, otherwise a transient
-    failure can be mistaken for an empty node and the stored data replaced.
-    """
     if not is_db_enabled() or get_session() is None:
         return None
     try:
@@ -134,7 +141,6 @@ async def fb_request(method: str, path: str, data=None):
 
 
 async def fb_get_strict(path: str):
-    """GET that raises StorageError on failure so callers never confuse failure with absence."""
     status, body, _ = await _fb_call("GET", path)
     if status == 200:
         return body
@@ -142,7 +148,6 @@ async def fb_get_strict(path: str):
 
 
 async def fb_get_etag(path: str):
-    """GET with ETag. Returns (value, etag); a missing node has etag ``null_etag``."""
     status, body, headers = await _fb_call("GET", path, headers={"X-Firebase-ETag": "true"})
     if status != 200:
         raise StorageError(f"GET {path} returned HTTP {status}")
@@ -151,7 +156,6 @@ async def fb_get_etag(path: str):
 
 
 async def fb_put_conditional(path: str, value, etag: str):
-    """Atomic compare-and-set: PUT only if the node still has *etag*. Returns (ok, conflict)."""
     status, _, _ = await _fb_call("PUT", path, value, headers={"if-match": etag})
     if status in (200, 201):
         return True, False
@@ -188,9 +192,20 @@ async def test_db_connection() -> tuple:
         return False, ms, config.redact_secret(str(exc))[:35]
 
 
-# Fields that must never be carried in memory/DB: registration dates are NOT derivable
-# from a Telegram user id, so any stored estimate is discarded on sight.
-_DROPPED_PROFILE_KEYS = ("est_reg", "est_registration", "estimated_registration")
+def is_human_user(user_obj: dict | None) -> bool:
+    if not isinstance(user_obj, dict):
+        return False
+    uid = user_obj.get("id") or user_obj.get("user_id")
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        return False
+    if uid_int <= 0:
+        return False
+    if user_obj.get("is_bot") is True:
+        return False
+    ctype = str(user_obj.get("type") or "private").strip().lower()
+    return ctype == "private"
 
 
 def _merge_profile(existing: dict, incoming: dict) -> dict:
@@ -200,6 +215,8 @@ def _merge_profile(existing: dict, incoming: dict) -> dict:
             continue
         if v is not None and v != "":
             merged[k] = v
+    if "description" in merged and not merged.get("bio"):
+        merged["bio"] = merged["description"]
     return merged
 
 
@@ -212,23 +229,29 @@ def cache_user_memory(user_obj: dict, is_registered: bool = False) -> dict:
             uid_int = int(uid)
         except Exception:
             return {}
+        if not is_human_user({**user_obj, "id": uid_int}):
+            return {}
         if is_registered:
             config.active_users.add(uid_int)
         existing = config.user_id_cache.get(uid_int, {})
+        old_uname = str(existing.get("username") or "").lstrip("@").lower()
         merged = _merge_profile(existing, user_obj)
         merged["id"] = uid_int
+        merged["type"] = "private"
         if len(config.user_id_cache) >= 10000 and uid_int not in config.user_id_cache:
             config.user_id_cache.pop(next(iter(config.user_id_cache)))
         config.user_id_cache[uid_int] = merged
-        uname = merged.get("username")
-        if uname:
-            key = f"@{uname.lower()}"
+        new_uname = str(merged.get("username") or "").lstrip("@").lower()
+        if old_uname and old_uname != new_uname:
+            config.username_cache.pop(f"@{old_uname}", None)
+        if new_uname:
+            key = f"@{new_uname}"
             if len(config.username_cache) >= 10000 and key not in config.username_cache:
                 config.username_cache.pop(next(iter(config.username_cache)))
             config.username_cache[key] = merged
         return merged
-    if user_obj.get("username"):
-        key = f"@{user_obj['username'].lower()}"
+    if user_obj.get("username") and not user_obj.get("is_bot"):
+        key = f"@{str(user_obj['username']).lstrip('@').lower()}"
         existing = config.username_cache.get(key, {})
         merged = _merge_profile(existing, user_obj)
         config.username_cache[key] = merged
@@ -236,20 +259,31 @@ def cache_user_memory(user_obj: dict, is_registered: bool = False) -> dict:
     return {}
 
 
+async def _update_username_index(uid_int: int, old_uname: str, new_uname: str) -> None:
+    if not is_db_enabled():
+        return
+    old_clean = old_uname.lstrip("@").lower()
+    new_clean = new_uname.lstrip("@").lower()
+    tasks = []
+    if old_clean and old_clean != new_clean:
+        tasks.append(fb_request("DELETE", f"usernames/{fb_key(old_clean)}"))
+    if new_clean and new_clean != old_clean:
+        tasks.append(fb_request("PUT", f"usernames/{fb_key(new_clean)}", uid_int))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def save_registered_user(user_obj: dict):
-    if not user_obj or user_obj.get("is_bot"):
+    if not is_human_user(user_obj):
         return
     uid = user_obj.get("id") or user_obj.get("user_id")
-    if not uid:
-        return
-    try:
-        uid_int = int(uid)
-    except Exception:
-        return
+    uid_int = int(uid)
 
     was_registered = uid_int in config.active_users
     prev = dict(config.user_id_cache.get(uid_int, {}))
     merged = cache_user_memory(user_obj, is_registered=True)
+    if not merged:
+        return
 
     changed = not was_registered or any(
         prev.get(k) != merged.get(k)
@@ -274,43 +308,67 @@ async def save_registered_user(user_obj: dict):
         merged["joined_at"] = now_ts
     clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
     await fb_request("PATCH", f"bot_users/{fb_key(uid_int)}", clean_payload)
-    if merged.get("username"):
-        uname_clean = fb_key(merged["username"].lower())
-        await fb_request("PUT", f"usernames/{uname_clean}", uid_int)
+    await _update_username_index(uid_int, str(prev.get("username") or ""), str(merged.get("username") or ""))
+
+
+def _append_history(existing_list: list | None, old_val: str, limit: int = 5) -> list:
+    items = [str(x) for x in (existing_list or []) if x]
+    if old_val and old_val not in items:
+        items.append(old_val)
+    return items[-limit:]
 
 
 async def save_user(user_obj: dict, log_to_group_text: str = ""):
-    if not user_obj:
+    if not is_human_user(user_obj):
         return
-    uid = user_obj.get("id") or user_obj.get("user_id")
-    existing_db = {}
-    if uid and int(uid) not in config.user_id_cache and is_db_enabled():
-        fetched = await fb_request("GET", f"saved_profiles/{fb_key(uid)}")
-        if isinstance(fetched, dict):
-            existing_db = fetched
-            cache_user_memory(existing_db, is_registered=False)
 
-    merged = cache_user_memory({**existing_db, **user_obj}, is_registered=False)
-    if uid and is_db_enabled():
-        payload = {
-            "id": int(uid),
-            "first_name": merged.get("first_name", ""),
-            "last_name": merged.get("last_name", ""),
-            "username": merged.get("username", ""),
-            "language_code": merged.get("language_code", ""),
-            "is_premium": merged.get("is_premium"),
-            "is_bot": merged.get("is_bot"),
-            "bio": merged.get("bio", "") or merged.get("description", ""),
-            "photo_id": merged.get("photo_id", ""),
-            "registration_month": merged.get("registration_month", ""),
-            "type": merged.get("type", "private"),
-            "updated_at": int(time.time()),
-        }
-        clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-        await fb_request("PATCH", f"saved_profiles/{fb_key(uid)}", clean_payload)
-        if merged.get("username"):
-            uname_clean = fb_key(merged["username"].lower())
-            await fb_request("PUT", f"usernames/{uname_clean}", int(uid))
+    uid_int = int(user_obj.get("id") or user_obj.get("user_id"))
+    existing = dict(config.user_id_cache.get(uid_int) or {})
+
+    if not existing and is_db_enabled():
+        fetched = await fb_request("GET", f"saved_profiles/{fb_key(uid_int)}")
+        if isinstance(fetched, dict):
+            existing = dict(fetched)
+            cache_user_memory(existing, is_registered=False)
+
+    if existing.get("is_bot") is True:
+        return
+
+    old_uname = str(existing.get("username") or "").lstrip("@")
+    old_full_name = f"{existing.get('first_name', '')} {existing.get('last_name', '')}".strip()
+
+    merged = cache_user_memory({**existing, **user_obj, "id": uid_int, "type": "private"}, is_registered=False)
+    if not merged:
+        return
+
+    changed_fields = {
+        k: merged[k]
+        for k in _SYNC_FIELDS
+        if merged.get(k) not in (None, "") and existing.get(k) != merged.get(k)
+    }
+
+    if is_db_enabled() and (changed_fields or not existing):
+        patch_payload: dict = dict(changed_fields)
+        patch_payload["id"] = uid_int
+        patch_payload["type"] = "private"
+        patch_payload["updated_at"] = int(time.time())
+        if not existing.get("first_seen_at"):
+            patch_payload["first_seen_at"] = patch_payload["updated_at"]
+
+        new_uname = str(merged.get("username") or "").lstrip("@")
+        if old_uname and new_uname and old_uname.lower() != new_uname.lower():
+            old_u_hist = _append_history(existing.get("old_usernames"), old_uname)
+            patch_payload["old_usernames"] = old_u_hist
+            merged["old_usernames"] = old_u_hist
+
+        new_full_name = f"{merged.get('first_name', '')} {merged.get('last_name', '')}".strip()
+        if old_full_name and new_full_name and old_full_name != new_full_name:
+            old_n_hist = _append_history(existing.get("old_names"), old_full_name)
+            patch_payload["old_names"] = old_n_hist
+            merged["old_names"] = old_n_hist
+
+        await fb_request("PATCH", f"saved_profiles/{fb_key(uid_int)}", patch_payload)
+        await _update_username_index(uid_int, old_uname, new_uname)
 
     if log_to_group_text and config.LOG_GROUP_ID:
         try:
@@ -320,31 +378,48 @@ async def save_user(user_obj: dict, log_to_group_text: str = ""):
             pass
 
 
-async def lookup_user_by_id(uid: int) -> dict:
-    if uid in config.user_id_cache:
-        return config.user_id_cache[uid]
+async def lookup_user_by_id(uid: int) -> dict | None:
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        return None
+    if uid_int <= 0:
+        return None
+    if uid_int in config.user_id_cache:
+        return dict(config.user_id_cache[uid_int])
     if not is_db_enabled():
         return None
-    data = await fb_request("GET", f"bot_users/{fb_key(uid)}")
-    if isinstance(data, dict):
-        return cache_user_memory(data, is_registered=True)
-    data = await fb_request("GET", f"saved_profiles/{fb_key(uid)}")
-    if isinstance(data, dict):
-        return cache_user_memory(data, is_registered=False)
-    return None
+
+    bot_data, saved_data = await asyncio.gather(
+        fb_request("GET", f"bot_users/{fb_key(uid_int)}"),
+        fb_request("GET", f"saved_profiles/{fb_key(uid_int)}"),
+    )
+    merged: dict = {}
+    if isinstance(bot_data, dict) and is_human_user({**bot_data, "id": uid_int}):
+        merged = _merge_profile(merged, bot_data)
+    if isinstance(saved_data, dict) and is_human_user({**saved_data, "id": uid_int}):
+        merged = _merge_profile(merged, saved_data)
+    if not merged:
+        return None
+    return cache_user_memory(merged, is_registered=isinstance(bot_data, dict))
 
 
-async def lookup_user_by_username(target: str) -> dict:
-    key = target.lower() if target.startswith("@") else f"@{target.lower()}"
+async def lookup_user_by_username(target: str) -> dict | None:
+    clean = str(target or "").lstrip("@").strip().lower()
+    if not clean:
+        return None
+    key = f"@{clean}"
     if key in config.username_cache:
-        return config.username_cache[key]
+        return dict(config.username_cache[key])
     if not is_db_enabled():
         return None
-    uname_clean = fb_key(key.lstrip("@"))
-    uid = await fb_request("GET", f"usernames/{uname_clean}")
-    if uid:
-        return await lookup_user_by_id(int(uid))
-    return None
+    uid = await fb_request("GET", f"usernames/{fb_key(clean)}")
+    if not uid:
+        return None
+    prof = await lookup_user_by_id(int(uid))
+    if prof and str(prof.get("username") or "").lstrip("@").lower() == clean:
+        return prof
+    return prof
 
 
 async def save_media(key: str, media_obj: dict):
@@ -411,18 +486,18 @@ async def load_initial_state():
         fb_request("GET", "stats/counters"),
     )
 
-    if isinstance(saved_data, dict):
-        for _, p_obj in saved_data.items():
-            if isinstance(p_obj, dict):
-                cache_user_memory(p_obj, is_registered=False)
-
     if isinstance(bot_users_data, dict):
         for _, u_obj in bot_users_data.items():
-            if isinstance(u_obj, dict):
+            if isinstance(u_obj, dict) and is_human_user(u_obj):
                 cache_user_memory(u_obj, is_registered=True)
 
+    if isinstance(saved_data, dict):
+        for _, p_obj in saved_data.items():
+            if isinstance(p_obj, dict) and is_human_user(p_obj):
+                cache_user_memory(p_obj, is_registered=False)
+
     logger.info(
-        "Loaded %d registered users and %d total cached profiles",
+        "Loaded %d registered users and %d total human cached profiles",
         len(config.active_users),
         len(config.user_id_cache),
     )
