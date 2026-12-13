@@ -1,19 +1,3 @@
-"""Exclusive companion-mode lock (database-backed, atomic).
-
-Rules enforced here
--------------------
-* A user may have **at most one** active companion mode (Girlfriend *or* Boyfriend).
-* The lock is owned by one specific companion chat - ``(chat_id, thread_id)``. A different
-  chat/thread (including a brand-new one) can never activate any companion mode while the
-  lock exists; it must resume the owner or release first.
-* The lock lives in the database, so it survives restarts. Writes use compare-and-set
-  (Firebase ``If-Match`` ETag), so two simultaneous activations cannot both succeed - not
-  even from two bot processes. An in-process per-user ``asyncio.Lock`` is only an
-  optimisation to reduce CAS contention.
-* If the lock cannot be verified (storage outage) activation FAILS CLOSED.
-
-Assistant mode needs no lock: it is the default for every new chat.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +32,6 @@ class LockResult:
 
 
 def companion_thread_id(mode: str) -> str:
-    """Stable id of the single persisted conversation belonging to *mode*."""
     return f"cp-{repo.check_mode(mode)}"
 
 
@@ -57,14 +40,18 @@ def _guard(user_id: int) -> asyncio.Lock:
     lock = _user_locks.get(uid)
     if lock is None:
         if len(_user_locks) > 5000:
-            _user_locks.clear()
+            unlocked = [k for k, v in _user_locks.items() if not v.locked()]
+            for k in unlocked[: (len(unlocked) // 2) + 1]:
+                _user_locks.pop(k, None)
         lock = _user_locks[uid] = asyncio.Lock()
     return lock
 
 
 async def get_active(user_id: int) -> dict | None:
-    """Return the persisted lock document, or None when no companion mode is active."""
-    doc, _ = await repo.load_lock(int(user_id))
+    uid = int(user_id)
+    if uid <= 0:
+        return None
+    doc, _ = await repo.load_lock(uid)
     return doc
 
 
@@ -76,15 +63,10 @@ async def acquire(
     *,
     resume: bool = False,
 ) -> LockResult:
-    """Try to activate *mode* for the requesting chat.
-
-    ``requester_thread`` is the thread id of the session asking. Activation succeeds only
-    when no lock exists, or when the requester *is* the lock owner. ``resume=True`` is the
-    explicit "go back to my active companion chat" path and succeeds for the same mode in
-    the same Telegram chat.
-    """
     mode = repo.check_mode(mode)
     uid = int(user_id)
+    if uid <= 0 or int(chat_id) != uid:
+        return LockResult(DENIED, None)
     async with _guard(uid):
         try:
             for _ in range(_CAS_ATTEMPTS):
@@ -107,7 +89,6 @@ async def acquire(
                 }
                 if await repo.cas_put_lock(uid, doc, etag):
                     return LockResult(ACQUIRED, doc)
-                # lost the race: another writer created/changed it; re-read and decide
             return LockResult(ERROR, None)
         except StorageError as exc:
             logger.warning("mode lock acquire failed closed: %s", exc)
@@ -115,12 +96,9 @@ async def acquire(
 
 
 async def release(user_id: int, *, token: str | None = None) -> bool:
-    """Release the user's companion lock. Returns True if a lock was removed.
-
-    The conversation history is deliberately NOT touched - releasing a mode never
-    deletes anything.
-    """
     uid = int(user_id)
+    if uid <= 0:
+        return False
     async with _guard(uid):
         try:
             for _ in range(_CAS_ATTEMPTS):
