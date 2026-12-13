@@ -39,6 +39,7 @@ TONE_LABEL = {
     "naughty": "😜 Playful",
 }
 PERSONAL_TITLE = "Your Personal SYNVA"
+_LANG_PER_PAGE = 10
 
 
 def _on(v: bool) -> str:
@@ -251,6 +252,28 @@ def _picker(title: str, buttons: list[dict], cols: int = 2) -> tuple[str, dict]:
     return title, ui.keyboard(*ui.grid(buttons, cols), [ui.back("ais_cp_menu", "⬅️ Back")])
 
 
+def _lang_picker(current_lang: str, page: int = 0) -> tuple[str, dict]:
+    lang_items = [(k, v) for k, v in cs.LANGUAGE_LABELS.items() if k != "auto"]
+    total_pages = max(1, (len(lang_items) + _LANG_PER_PAGE - 1) // _LANG_PER_PAGE)
+    p = max(0, min(total_pages - 1, int(page)))
+    chunk = lang_items[p * _LANG_PER_PAGE : (p + 1) * _LANG_PER_PAGE]
+
+    rows = []
+    if p == 0:
+        rows.append([ui.primary(cs.LANGUAGE_LABELS["auto"], "ais_cp_lang_set:auto")])
+    rows.extend(ui.grid([ui.primary(v, f"ais_cp_lang_set:{k}") for k, v in chunk], 2))
+    rows.append(ui.pager("ais_cp_lang_p", p, total_pages))
+    rows.append([ui.back("ais_cp_menu", "⬅️ Back")])
+
+    cur_label = cs.LANGUAGE_LABELS.get(current_lang, cs.LANGUAGE_LABELS["auto"])
+    text = (
+        f"🗣️ <b>Chat Language (Page {p + 1}/{total_pages})</b>\n"
+        f"Select your preferred language (default is Auto).\n"
+        f"Current: <b>{cur_label}</b>"
+    )
+    return text, ui.keyboard(*rows)
+
+
 async def handle_callback(cq: dict, chat_id: int, msg_id: int, user_id: int, data: str, hooks: dict) -> bool:
     if not data.startswith("ais_cp_"):
         return False
@@ -396,6 +419,14 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
         await _show_settings(chat_id, msg_id, user_id, mode, hooks, edit=True)
         return True
 
+    if data == "ais_cp_lang" or data.startswith("ais_cp_lang_p:"):
+        raw_p = data.split(":", 1)[1] if ":" in data else "0"
+        page = int(raw_p) if raw_p.isdigit() else 0
+        await ans()
+        text, markup = _lang_picker(s.language, page)
+        await _render(chat_id, msg_id, user_id, text, markup, edit=True)
+        return True
+
     if data.startswith("ais_cp_tg:"):
         which = data.split(":", 1)[1]
         if which == "pro":
@@ -437,15 +468,6 @@ async def _route(cq_id: str, chat_id: int, msg_id: int, user_id: int, data: str,
         "ais_cp_tz": (
             "🕒 <b>Your Timezone</b>\nSelect your city or use <code>/companion tz Area/City</code>.",
             [ui.primary(z.split("/")[-1].replace("_", " "), f"ais_cp_tz_set:{i}") for i, z in enumerate(cs.TZ_SHORTLIST)],
-            2,
-        ),
-        "ais_cp_lang": (
-            (
-                f"🗣️ <b>Chat Language (20 Languages)</b>\n"
-                f"Select your preferred language (default is Auto).\n"
-                f"Current: <b>{cs.LANGUAGE_LABELS.get(s.language, cs.LANGUAGE_LABELS['auto'])}</b>"
-            ),
-            [ui.primary(v, f"ais_cp_lang_set:{k}") for k, v in cs.LANGUAGE_LABELS.items()],
             2,
         ),
         "ais_cp_tone": (
