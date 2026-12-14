@@ -14,7 +14,6 @@ from features.ai import voice as ai_voice
 from features.companion import engine as companion_engine
 from features.inspector import pyro_service
 from features.media.downloader import proxy_telegram_file
-from features.vault import manager as vault_mgr
 from features.vault import web_views
 from router.dispatcher import process_update
 from security.crypto import verify_webhook_secret
@@ -25,7 +24,6 @@ logger = logging.getLogger("synva")
 
 _polling_task = None
 _stats_task = None
-_vault_cleanup_task = None
 
 
 async def web_index(request: web.Request) -> web.Response:
@@ -112,27 +110,6 @@ async def periodic_stats_sync():
             continue
 
 
-async def periodic_vault_cleanup():
-    while True:
-        try:
-            await asyncio.sleep(120)
-            now = time.time()
-            for vid, rule in list(vault_mgr.vault_cache.items()):
-                if rule and rule.get("expires_at", 0) > 0 and now > rule["expires_at"]:
-                    await vault_mgr.purge_vault_completely(vid, rule)
-            if database.is_db_enabled():
-                all_vaults = await database.fb_request("GET", "vault")
-                if isinstance(all_vaults, dict):
-                    for vid, rule in all_vaults.items():
-                        if isinstance(rule, dict) and rule.get("expires_at", 0) > 0 and now > rule.get("expires_at", 0):
-                            await vault_mgr.purge_vault_completely(vid, rule)
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            logger.warning("Vault auto-cleanup error: %s", redact_secret(str(exc)))
-            continue
-
-
 async def _engine_send(user_id: int, text: str, silent: bool = False):
     from core.telegram_api import send_message
 
@@ -156,11 +133,10 @@ async def _start_services() -> None:
 
 
 async def on_startup(app: web.Application):
-    global _polling_task, _stats_task, _vault_cleanup_task
+    global _polling_task, _stats_task
     await init_session()
     await database.load_initial_state()
     _stats_task = asyncio.create_task(periodic_stats_sync())
-    _vault_cleanup_task = asyncio.create_task(periodic_vault_cleanup())
 
     if not config.BOT_TOKEN:
         logger.error("BOT_TOKEN environment variable is missing")
@@ -212,12 +188,6 @@ async def on_cleanup(app: web.Application):
         _stats_task.cancel()
         try:
             await _stats_task
-        except asyncio.CancelledError:
-            pass
-    if _vault_cleanup_task:
-        _vault_cleanup_task.cancel()
-        try:
-            await _vault_cleanup_task
         except asyncio.CancelledError:
             pass
     await database.sync_stats()
