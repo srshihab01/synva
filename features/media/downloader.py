@@ -33,7 +33,6 @@ from core.telegram_api import (
     tg_api,
     tg_file_url,
 )
-from features.vault.manager import get_vault, purge_vault_completely
 from security.sanitizer import is_safe_public_url, redact_secret, sanitize_filename
 
 logger = logging.getLogger("synva")
@@ -137,70 +136,43 @@ def _decode_json_str(raw: str) -> str:
         return html.unescape(raw.replace("\\/", "/"))
 
 
-def _probe_duration(data: bytes, ext: str = "mp4") -> tuple[int, str]:
-    ff = _get_ffmpeg_path()
-    if ff and data:
-        uid = uuid.uuid4().hex[:10]
-        p = f"/tmp/dur_{uid}.{ext}"
-        try:
-            with open(p, "wb") as f:
-                f.write(data)
-            cmd = [ff, "-i", p]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-            out = proc.stderr.decode("utf-8", errors="ignore")
-            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", out)
-            if m:
-                h = int(m.group(1))
-                mn = int(m.group(2))
-                s = float(m.group(3))
-                total_s = h * 3600 + mn * 60 + s
-                if total_s > 0:
-                    return int(round(total_s)), format_duration(total_s)
-        except Exception:
-            pass
-        finally:
-            if os.path.exists(p):
+def _probe_mp4_duration(data: bytes) -> str:
+    if not data or len(data) < 40:
+        return "N/A"
+    chunks = [data[:262144]]
+    if len(data) > 262144:
+        chunks.append(data[-262144:])
+    for chunk in chunks:
+        start = 0
+        while True:
+            idx = chunk.find(b"mvhd", start)
+            if idx == -1 or idx + 36 > len(chunk):
+                break
+            if idx >= 4:
                 try:
-                    os.remove(p)
-                except Exception:
-                    pass
-
-    if data and len(data) >= 40:
-        chunks = [data[:262144]]
-        if len(data) > 262144:
-            chunks.append(data[-262144:])
-        for chunk in chunks:
-            start = 0
-            while True:
-                idx = chunk.find(b"mvhd", start)
-                if idx == -1 or idx + 36 > len(chunk):
-                    break
-                if idx >= 4:
-                    try:
-                        box_size = struct.unpack(">I", chunk[idx - 4 : idx])[0]
-                        if box_size not in (108, 120):
-                            start = idx + 4
-                            continue
-                    except Exception:
-                        pass
-                ver = chunk[idx + 4]
-                try:
-                    if ver == 0 and idx + 24 <= len(chunk):
-                        timescale, dur = struct.unpack(">II", chunk[idx + 16 : idx + 24])
-                    elif ver == 1 and idx + 36 <= len(chunk):
-                        timescale, dur = struct.unpack(">IQ", chunk[idx + 24 : idx + 36])
-                    else:
+                    box_size = struct.unpack(">I", chunk[idx - 4 : idx])[0]
+                    if box_size not in (108, 120):
                         start = idx + 4
                         continue
-                    if timescale > 0 and dur > 0:
-                        secs = dur / timescale
-                        if 0.5 <= secs <= 86400:
-                            return int(round(secs)), format_duration(secs)
                 except Exception:
                     pass
-                start = idx + 4
-
-    return 0, "N/A"
+            ver = chunk[idx + 4]
+            try:
+                if ver == 0 and idx + 24 <= len(chunk):
+                    timescale, dur = struct.unpack(">II", chunk[idx + 16 : idx + 24])
+                elif ver == 1 and idx + 36 <= len(chunk):
+                    timescale, dur = struct.unpack(">IQ", chunk[idx + 24 : idx + 36])
+                else:
+                    start = idx + 4
+                    continue
+                if timescale > 0 and dur > 0:
+                    secs = dur / timescale
+                    if 0.5 <= secs <= 86400:
+                        return format_duration(secs)
+            except Exception:
+                pass
+            start = idx + 4
+    return "N/A"
 
 
 def _convert_bytes_to_mp3(video_bytes: bytes) -> tuple:
@@ -1230,7 +1202,7 @@ def _format_diagnostic_error(
         if author:
             m_lines.append(f"├─ 👤 <b>Creator:</b> <code>{html.escape(author[:50])}</code>")
         if duration and duration != "N/A":
-            m_lines.append(f"└─ ⏱️ <b>Duration:</b> <code>{html.escape(duration)}</code>")
+            m_lines.append(f"└─ ⏱️ <b>Duration:</b> <a href=\"{html.escape(target_url, quote=True)}\">{html.escape(duration)}</a>")
         meta_block = "<blockquote>" + "\n".join(m_lines) + "</blockquote>\n"
 
     lines = []
@@ -1334,7 +1306,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
     video_title = yt_meta.get("title") or "Social Media Video"
     author_name = yt_meta.get("channel") or "Creator"
     duration_text = yt_meta.get("duration") or "N/A"
-    duration_seconds = 0
 
     try:
         url_matches = re.findall(r"https?://[^\s]+", text)
@@ -1531,8 +1502,7 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                 video_title = (info.get("title") or video_title).strip()
                 author_name = info.get("uploader") or info.get("channel") or author_name
                 if info.get("duration"):
-                    duration_seconds = int(round(info["duration"]))
-                    duration_text = format_duration(info["duration"])
+                    duration_text = format_duration(info.get("duration"))
                 picked_url, picked_q, picked_headers = _pick_direct_http_format(info, audio_only=audio_only)
                 fallback_direct_url = picked_url
                 video_download_url = picked_url
@@ -1618,10 +1588,10 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
         if media_bytes and platform == "youtube" and audio_only:
             await update_status(video_title[:45], "Converting to MP3 audio...", 90, force=True)
-            probed_sec, probed_dur = await asyncio.to_thread(_probe_duration, media_bytes, "mp4")
-            if probed_sec > 0:
-                duration_seconds = probed_sec
-                duration_text = probed_dur
+            if duration_text == "N/A":
+                probed_dur = await asyncio.to_thread(_probe_mp4_duration, media_bytes)
+                if probed_dur != "N/A":
+                    duration_text = probed_dur
             media_bytes, media_ext = await asyncio.to_thread(_convert_bytes_to_mp3, media_bytes)
             if len(media_bytes) > config.MAX_UPLOAD_BYTES:
                 known_mb = len(media_bytes) / (1024 * 1024)
@@ -1637,9 +1607,8 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
             if dl_info:
                 video_title = (dl_info.get("title") or video_title).strip()
                 author_name = dl_info.get("uploader") or dl_info.get("channel") or author_name
-                if dl_info.get("duration"):
-                    duration_seconds = int(round(dl_info["duration"]))
-                    duration_text = format_duration(dl_info["duration"])
+                if duration_text == "N/A" and dl_info.get("duration"):
+                    duration_text = format_duration(dl_info.get("duration"))
                 if not fallback_direct_url:
                     fb_u, _, _ = _pick_direct_http_format(dl_info, audio_only=audio_only)
                     if fb_u:
@@ -1656,27 +1625,18 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
                         known_mb = float(m_sz.group(1))
                 error_trace.append(f"yt-dlp: {dl_err}")
 
-        if media_bytes:
-            exact_sec, exact_dur = await asyncio.to_thread(_probe_duration, media_bytes, media_ext)
-            if exact_sec > 0:
-                duration_seconds = exact_sec
-                duration_text = exact_dur
-            elif duration_seconds == 0 and duration_text != "N/A":
-                p_parts = duration_text.split(":")
-                try:
-                    if len(p_parts) == 2:
-                        duration_seconds = int(p_parts[0]) * 60 + int(p_parts[1])
-                    elif len(p_parts) == 3:
-                        duration_seconds = int(p_parts[0]) * 3600 + int(p_parts[1]) * 60 + int(p_parts[2])
-                except Exception:
-                    pass
+        if media_bytes and duration_text == "N/A" and not audio_only:
+            probed_dur = await asyncio.to_thread(_probe_mp4_duration, media_bytes)
+            if probed_dur != "N/A":
+                duration_text = probed_dur
 
         def build_caption(size_label: str) -> str:
             head_icon = "🎵" if audio_only else "🎬"
+            dur_html = f'<a href="{html.escape(target_url, quote=True)}">{html.escape(duration_text)}</a>'
             return (
                 f"<blockquote>{head_icon} <b>{html.escape(video_title[:160])}</b></blockquote>\n"
                 f"<blockquote>┌─ 👤 <b>Creator:</b> <code>{html.escape(author_name)}</code>\n"
-                f"├─ ⏱️ <b>Duration:</b> <code>{html.escape(duration_text)}</code>\n"
+                f"├─ ⏱️ <b>Duration:</b> {dur_html}\n"
                 f"├─ 🎞️ <b>Quality:</b> <code>{html.escape(quality_label)}</code>\n"
                 f"├─ 📦 <b>Size:</b> <code>{size_label}</code>\n"
                 f"└─ 📥 <b>By:</b> {buyer_html}</blockquote>"
@@ -1739,8 +1699,6 @@ async def handle_video_download(chat_id: int, msg: dict, text: str, audio_only: 
 
         form = aiohttp.FormData()
         form.add_field("chat_id", str(chat_id))
-        if duration_seconds > 0:
-            form.add_field("duration", str(int(duration_seconds)))
         if audio_only:
             mime = "audio/mpeg" if media_ext == "mp3" else "audio/mp4"
             form.add_field("audio", media_bytes, filename=f"synva_audio.{media_ext}", content_type=mime)
@@ -1967,17 +1925,6 @@ async def proxy_telegram_file(request: web.Request, filename: str, media_data: d
     if not media_data or not media_data.get("fileId"):
         return web.Response(text="Link Expired or Not Found", status=404)
 
-    vid = media_data.get("vaultId") or filename
-    rule = await get_vault(vid, media_data)
-    if not rule or rule.get("revoked"):
-        return web.Response(text="Media Expired or Deleted", status=410)
-    if rule.get("expires_at", 0) > 0 and time.time() > rule["expires_at"]:
-        await purge_vault_completely(vid, rule)
-        return web.Response(text="Media Expired and Purged", status=410)
-
-    if rule.get("password_hash") and request.query.get("download") == "1":
-        return web.Response(text="Direct download forbidden for password protected media", status=403)
-
     session = get_session()
     if session is None or not config.BOT_TOKEN:
         return web.Response(text="Service Unavailable", status=503)
@@ -2017,9 +1964,7 @@ async def proxy_telegram_file(request: web.Request, filename: str, media_data: d
     try:
         out_headers = {
             "Content-Type": tg_resp.headers.get("Content-Type", "application/octet-stream"),
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache",
-            "Expires": "0",
+            "Cache-Control": "private, max-age=300",
             "X-Content-Type-Options": "nosniff",
         }
         for header_name in ("Content-Length", "Content-Range", "Accept-Ranges"):
